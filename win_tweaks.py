@@ -212,7 +212,8 @@ def _scan_broken_registry_paths() -> list[tuple[str, str]]:
 
 
 def _parse_driver_version(ver_str: str) -> tuple[int, ...]:
-    ver_part = ver_str.strip().split()[0] if ver_str.strip() else ""
+    tokens = ver_str.strip().split()
+    ver_part = next((t for t in reversed(tokens) if "." in t), "")
     nums = []
     for part in ver_part.split("."):
         if part.isdigit():
