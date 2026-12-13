@@ -1,0 +1,210 @@
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+
+from classifier import KEEP, SAFE
+
+FO_DELETE = 3
+FOF_SILENT = 0x0004
+FOF_NOCONFIRMATION = 0x0010
+FOF_ALLOWUNDO = 0x0040
+FOF_NOERRORUI = 0x0400
+
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("wFunc", wintypes.UINT),
+        ("pFrom", wintypes.LPCWSTR),
+        ("pTo", wintypes.LPCWSTR),
+        ("fFlags", wintypes.WORD),
+        ("fAnyOperationsAborted", wintypes.BOOL),
+        ("hNameMappings", ctypes.c_void_p),
+        ("lpszProgressTitle", wintypes.LPCWSTR),
+    ]
+
+
+@dataclass
+class DeleteResult:
+    path: str
+    status: str
+    deleted_count: int = 0
+    skipped_count: int = 0
+    error: str = ""
+
+
+def _critical_protected_paths() -> set[str]:
+    sys_drive = os.environ.get("SystemDrive", "C:").rstrip("\\") + "\\"
+    windir = os.environ.get("WINDIR", os.path.join(sys_drive, "Windows"))
+    pf = os.environ.get("ProgramFiles", os.path.join(sys_drive, "Program Files"))
+    pf86 = os.environ.get("ProgramFiles(x86)", os.path.join(sys_drive, "Program Files (x86)"))
+    pdata = os.environ.get("ProgramData", os.path.join(sys_drive, "ProgramData"))
+    users = os.path.join(sys_drive, "Users")
+    user_profile = os.environ.get("USERPROFILE", "")
+    protected = {
+        os.path.normpath(p).lower()
+        for p in [sys_drive, windir, pf, pf86, pdata, users, user_profile]
+        if p
+    }
+    return protected
+
+
+def is_protected_path(path: str) -> bool:
+    norm = os.path.normpath(path).lower()
+    if len(norm) <= 3 and norm.endswith(":\\"):
+        return True
+    if norm in _critical_protected_paths():
+        return True
+    windir = os.path.normpath(os.environ.get("WINDIR", r"C:\Windows")).lower()
+    win_temp = os.path.join(windir, "temp")
+    if norm.startswith(windir + "\\") and norm != win_temp and not norm.startswith(win_temp + "\\"):
+        return True
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(env_key, "")
+        if base:
+            base_norm = os.path.normpath(base).lower()
+            if norm == base_norm or norm.startswith(base_norm + "\\"):
+                return True
+    return False
+
+
+def send_to_recycle_bin(path: str) -> None:
+    norm = os.path.normpath(path)
+    op = SHFILEOPSTRUCTW()
+    op.hwnd = None
+    op.wFunc = FO_DELETE
+    op.pFrom = norm + "\0\0"
+    op.pTo = None
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+    op.fAnyOperationsAborted = False
+    op.hNameMappings = None
+    op.lpszProgressTitle = None
+    res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if res != 0:
+        raise OSError(f"SHFileOperationW вернул код ошибки {res}")
+    if op.fAnyOperationsAborted:
+        raise OSError("Операция удаления в Корзину была отменена")
+    if os.path.lexists(norm):
+        raise OSError("Объект остался на диске после отправки в Корзину")
+
+
+def _on_rm_error(func, path, exc_info):
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except OSError:
+        pass
+
+
+def _is_temp_dir(path: str) -> bool:
+    norm = os.path.normpath(path).lower()
+    user_temp = os.path.normpath(os.environ.get("TEMP", "")).lower()
+    win_temp = os.path.normpath(os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Temp")).lower()
+    return norm in {user_temp, win_temp} or norm.endswith("\\appdata\\local\\temp")
+
+
+def _clear_temp_contents(path: str, permanent: bool) -> DeleteResult:
+    deleted = 0
+    skipped = 0
+    last_err = ""
+    try:
+        entries = list(os.scandir(path))
+    except OSError as exc:
+        return DeleteResult(path=path, status="error", error=str(exc))
+
+    for entry in entries:
+        try:
+            if not permanent:
+                send_to_recycle_bin(entry.path)
+                deleted += 1
+            elif entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path, ignore_errors=False, onerror=_on_rm_error)
+                deleted += 1
+            else:
+                try:
+                    os.chmod(entry.path, stat.S_IWRITE)
+                except OSError:
+                    pass
+                os.remove(entry.path)
+                deleted += 1
+        except OSError as exc:
+            skipped += 1
+            last_err = str(exc)
+
+    status = "partial" if skipped > 0 and deleted > 0 else ("skipped" if skipped > 0 and deleted == 0 else "deleted")
+    return DeleteResult(path=path, status=status, deleted_count=deleted, skipped_count=skipped, error=last_err)
+
+
+def delete_path(
+    path: str,
+    safety: str,
+    permanent: bool = False,
+    allow_dir_delete: bool = False,
+) -> DeleteResult:
+    norm = os.path.normpath(path)
+    if safety == KEEP:
+        return DeleteResult(path=norm, status="blocked", error="Объекты уровня KEEP защищены от удаления.")
+
+    if not os.path.lexists(norm):
+        return DeleteResult(path=norm, status="missing", error="Объект не найден на диске.")
+
+    if norm.lower().endswith("\\$recycle.bin") and len(norm) >= 14:
+        drive_letter = norm[0].upper()
+        res = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f"Clear-RecycleBin -DriveLetter {drive_letter} -Force",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if res.returncode != 0:
+            return DeleteResult(path=norm, status="error", error=(res.stderr or res.stdout).strip())
+        return DeleteResult(path=norm, status="deleted", deleted_count=1)
+
+    if is_protected_path(norm):
+        return DeleteResult(path=norm, status="blocked", error="Защищённый системный каталог или корень диска.")
+
+    if Path(norm).is_symlink():
+        return DeleteResult(path=norm, status="blocked", error="Удаление символических ссылок/junction запрещено.")
+
+    if _is_temp_dir(norm) and os.path.isdir(norm):
+        return _clear_temp_contents(norm, permanent=permanent)
+
+    if os.path.isdir(norm) and not allow_dir_delete:
+        return DeleteResult(path=norm, status="blocked", error="Удаление каталога требует явного согласия.")
+
+    if not permanent:
+        try:
+            send_to_recycle_bin(norm)
+            return DeleteResult(path=norm, status="recycled", deleted_count=1)
+        except OSError as exc:
+            return DeleteResult(path=norm, status="error", error=str(exc))
+
+    try:
+        if os.path.isfile(norm):
+            try:
+                os.chmod(norm, stat.S_IWRITE)
+            except OSError:
+                pass
+            os.remove(norm)
+            return DeleteResult(path=norm, status="deleted", deleted_count=1)
+        if os.path.isdir(norm):
+            shutil.rmtree(norm, ignore_errors=False, onerror=_on_rm_error)
+            return DeleteResult(path=norm, status="deleted", deleted_count=1)
+    except OSError as exc:
+        return DeleteResult(path=norm, status="error", error=str(exc))
+
+    return DeleteResult(path=norm, status="skipped", error="Неподдерживаемый тип объекта.")

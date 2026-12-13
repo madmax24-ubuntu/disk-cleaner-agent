@@ -66,17 +66,29 @@ def _dir_size(path: str) -> int:
     return total
 
 
-def _clear_dir_contents(path: str) -> None:
+def _clear_dir_contents(path: str) -> tuple[int, int]:
     if not path or not os.path.isdir(path):
-        return
+        return 0, 0
+    deleted = 0
+    skipped = 0
     for e in os.scandir(path):
         try:
             if e.is_dir(follow_symlinks=False):
-                shutil.rmtree(e.path, ignore_errors=True)
+                shutil.rmtree(e.path, ignore_errors=False)
+                deleted += 1
             else:
                 os.remove(e.path)
+                deleted += 1
         except OSError:
-            pass
+            skipped += 1
+    return deleted, skipped
+
+
+def _get_service_running(service_name: str) -> bool:
+    code, out = _run_cmd(["sc", "query", service_name])
+    if code != 0:
+        return False
+    return "running" in out.lower() or "выполняется" in out.lower()
 
 
 def _reg_read(root: int, subkey: str, name: str, default=None):
@@ -217,22 +229,30 @@ def _count_old_oem_drivers() -> list[tuple[str, str]]:
     return candidates
 
 
-def get_win_clean_tasks() -> list[WinCleanTask]:
+def _win_paths() -> tuple[str, str, str, str]:
+    sys_drive = os.environ.get("SystemDrive", "C:").rstrip("\\") + "\\"
+    windir = os.environ.get("WINDIR", os.path.join(sys_drive, "Windows"))
+    pdata = os.environ.get("ProgramData", os.path.join(sys_drive, "ProgramData"))
     local = os.environ.get("LOCALAPPDATA", "")
+    return sys_drive, windir, pdata, local
+
+
+def get_win_clean_tasks() -> list[WinCleanTask]:
+    sys_drive, windir, pdata, local = _win_paths()
 
     wer_dirs = [
-        r"C:\ProgramData\Microsoft\Windows\WER",
+        os.path.join(pdata, "Microsoft", "Windows", "WER"),
         os.path.join(local, "CrashDumps"),
-        r"C:\Windows\Minidump",
+        os.path.join(windir, "Minidump"),
     ]
     wer_sz = sum(_dir_size(d) for d in wer_dirs) / (1024**2)
 
-    wu_sz = _dir_size(r"C:\Windows\SoftwareDistribution\Download") / (1024**2)
-    do_sz = _dir_size(r"C:\Windows\SoftwareDistribution\DeliveryOptimization") / (1024**2)
+    wu_sz = _dir_size(os.path.join(windir, "SoftwareDistribution", "Download")) / (1024**2)
+    do_sz = _dir_size(os.path.join(windir, "SoftwareDistribution", "DeliveryOptimization")) / (1024**2)
     logs_sz = (
-        _dir_size(r"C:\Windows\Logs\CBS")
-        + _dir_size(r"C:\Windows\Logs\DISM")
-        + _dir_size(r"C:\Windows\Panther")
+        _dir_size(os.path.join(windir, "Logs", "CBS"))
+        + _dir_size(os.path.join(windir, "Logs", "DISM"))
+        + _dir_size(os.path.join(windir, "Panther"))
     ) / (1024**2)
     explorer_dir = os.path.join(local, "Microsoft", "Windows", "Explorer")
     thumb_sz = 0.0
@@ -243,7 +263,9 @@ def get_win_clean_tasks() -> list[WinCleanTask]:
                     thumb_sz += e.stat(follow_symlinks=False).st_size / (1024**2)
                 except OSError:
                     pass
-    prefetch_sz = _dir_size(r"C:\Windows\Prefetch") / (1024**2)
+    prefetch_sz = _dir_size(os.path.join(windir, "Prefetch")) / (1024**2)
+    win_old_dir = os.path.join(sys_drive, "Windows.old")
+    win_old_sz = _dir_size(win_old_dir) / (1024**2) if os.path.isdir(win_old_dir) else 0.0
     broken_reg = _scan_broken_registry_paths()
     old_drivers = _count_old_oem_drivers()
 
@@ -283,7 +305,7 @@ def get_win_clean_tasks() -> list[WinCleanTask]:
         WinCleanTask(
             key="win_update",
             title="Кэш загруженных обновлений Windows (SoftwareDistribution\\Download)",
-            description="Временные файлы уже установленных обновлений Windows.",
+            description="Временные файлы уже установленных обновлений Windows (с корректным управлением wuauserv).",
             needs_admin=True,
             status_text=f"{wu_sz:.1f} МБ",
         ),
@@ -297,9 +319,16 @@ def get_win_clean_tasks() -> list[WinCleanTask]:
         WinCleanTask(
             key="prefetch",
             title="Старый кэш Prefetch",
-            description="Файлы предзагрузки программ (C:\\Windows\\Prefetch). Windows пересоздаст актуальные.",
+            description=f"Файлы предзагрузки программ ({os.path.join(windir, 'Prefetch')}). Windows пересоздаст актуальные.",
             needs_admin=True,
             status_text=f"{prefetch_sz:.1f} МБ",
+        ),
+        WinCleanTask(
+            key="win_old",
+            title="Удаление Windows.old (штатная очистка Windows)",
+            description="Удаляет предыдущую установку Windows через штатный cleanmgr (Previous Installations).",
+            needs_admin=True,
+            status_text=f"{win_old_sz:.1f} МБ" if win_old_sz > 0 else "Отсутствует",
         ),
         WinCleanTask(
             key="old_drivers",
@@ -326,7 +355,7 @@ def get_win_clean_tasks() -> list[WinCleanTask]:
 
 
 def run_win_clean_task(key: str) -> str:
-    local = os.environ.get("LOCALAPPDATA", "")
+    sys_drive, windir, pdata, local = _win_paths()
     if key == "broken_reg":
         broken = _scan_broken_registry_paths()
         if not broken:
@@ -346,43 +375,71 @@ def run_win_clean_task(key: str) -> str:
         return f"Удалено записей: {removed} (бэкап в папке backups)."
 
     if key == "wer_dumps":
+        d_cnt, s_cnt = 0, 0
         for d in [
-            r"C:\ProgramData\Microsoft\Windows\WER",
+            os.path.join(pdata, "Microsoft", "Windows", "WER"),
             os.path.join(local, "CrashDumps"),
-            r"C:\Windows\Minidump",
+            os.path.join(windir, "Minidump"),
         ]:
-            _clear_dir_contents(d)
-        return "Отчёты WER и дампы очищены."
+            dd, ss = _clear_dir_contents(d)
+            d_cnt += dd
+            s_cnt += ss
+        return f"Отчёты WER и дампы: удалено {d_cnt}, пропущено занятых {s_cnt}."
 
     if key == "thumb_cache":
         explorer_dir = os.path.join(local, "Microsoft", "Windows", "Explorer")
+        d_cnt, s_cnt = 0, 0
         if os.path.isdir(explorer_dir):
             for e in os.scandir(explorer_dir):
                 if e.is_file(follow_symlinks=False) and e.name.lower().startswith(("thumbcache_", "iconcache_")):
                     try:
                         os.remove(e.path)
+                        d_cnt += 1
                     except OSError:
-                        pass
-        return "Кэш эскизов очищен (занятые Проводником файлы пропущены)."
+                        s_cnt += 1
+        return f"Кэш эскизов: удалено {d_cnt}, пропущено занятых {s_cnt}."
 
     if key == "win_logs":
-        for d in [r"C:\Windows\Logs\CBS", r"C:\Windows\Logs\DISM", r"C:\Windows\Panther"]:
-            _clear_dir_contents(d)
-        return "Логи CBS/DISM/Panther очищены."
+        d_cnt, s_cnt = 0, 0
+        for d in [
+            os.path.join(windir, "Logs", "CBS"),
+            os.path.join(windir, "Logs", "DISM"),
+            os.path.join(windir, "Panther"),
+        ]:
+            dd, ss = _clear_dir_contents(d)
+            d_cnt += dd
+            s_cnt += ss
+        return f"Логи CBS/DISM/Panther: удалено {d_cnt}, пропущено занятых {s_cnt}."
 
     if key == "win_update":
-        _run_cmd(["net", "stop", "wuauserv"])
-        _clear_dir_contents(r"C:\Windows\SoftwareDistribution\Download")
-        _run_cmd(["net", "start", "wuauserv"])
-        return "Кэш обновлений Windows очищен."
+        was_running = _get_service_running("wuauserv")
+        if was_running:
+            stop_code, stop_out = _run_cmd(["net", "stop", "wuauserv"])
+            if stop_code != 0:
+                return f"Не удалось остановить wuauserv: {stop_out[:180]}"
+        try:
+            d_cnt, s_cnt = _clear_dir_contents(os.path.join(windir, "SoftwareDistribution", "Download"))
+        finally:
+            if was_running:
+                _run_cmd(["net", "start", "wuauserv"])
+        return f"Кэш обновлений: удалено {d_cnt}, пропущено {s_cnt}."
 
     if key == "delivery_opt":
-        _clear_dir_contents(r"C:\Windows\SoftwareDistribution\DeliveryOptimization")
-        return "Кэш Delivery Optimization очищен."
+        d_cnt, s_cnt = _clear_dir_contents(os.path.join(windir, "SoftwareDistribution", "DeliveryOptimization"))
+        return f"Кэш Delivery Optimization: удалено {d_cnt}, пропущено {s_cnt}."
 
     if key == "prefetch":
-        _clear_dir_contents(r"C:\Windows\Prefetch")
-        return "Кэш Prefetch очищен."
+        d_cnt, s_cnt = _clear_dir_contents(os.path.join(windir, "Prefetch"))
+        return f"Кэш Prefetch: удалено {d_cnt}, пропущено {s_cnt}."
+
+    if key == "win_old":
+        win_old_dir = os.path.join(sys_drive, "Windows.old")
+        if not os.path.isdir(win_old_dir):
+            return "Каталог Windows.old отсутствует."
+        vc_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches\Previous Installations"
+        _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, vc_key, "StateFlags0099", 2)
+        code, out = _run_cmd(["cleanmgr", "/sagerun:99"], timeout=300)
+        return "Штатная очистка Windows.old завершена." if code == 0 else f"cleanmgr код {code}: {out[:200]}"
 
     if key == "old_drivers":
         drivers = _count_old_oem_drivers()

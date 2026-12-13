@@ -1,16 +1,13 @@
 import argparse
 import html
 import json
-import os
-import shutil
-import stat
-import subprocess
 import sys
 import traceback
 import webbrowser
 from pathlib import Path
 
 from classifier import CAUTION, KEEP, SAFE, ClassifiedItem, classify_results
+from deleter import DeleteResult, delete_path
 from scanner import ScanResult, get_disk_usage, scan_drive
 
 if sys.platform == "win32":
@@ -56,6 +53,10 @@ def print_console_report(scan: ScanResult, grouped: dict[str, list[ClassifiedIte
     print_section("🟢 БЕЗОПАСНО УДАЛИТЬ (SAFE)", grouped[SAFE])
     print_section("🟡 ПРОВЕРИТЬ ВРУЧНУЮ (CAUTION)", grouped[CAUTION])
     print_section("🔴 СИСТЕМНОЕ / НЕ УДАЛЯТЬ (KEEP)", grouped[KEEP], limit=10)
+    if scan.skipped_dirs:
+        print(f"\n--- Пропущено каталогов при сканировании: {len(scan.skipped_dirs)} ---")
+        for sp, reason in scan.skipped_dirs[:10]:
+            print(f"  {sp} ({reason})")
 
 
 def export_json(path: str, scan: ScanResult, grouped: dict[str, list[ClassifiedItem]]) -> None:
@@ -160,76 +161,44 @@ function filterRows(level, btn) {{
     Path(path).write_text(doc, encoding="utf-8", errors="replace")
 
 
-def _on_rm_error(func, path, exc_info):
-    try:
-        os.chmod(path, stat.S_IWRITE)
-        func(path)
-    except OSError:
-        pass
+def _format_delete_result(res: DeleteResult) -> str:
+    if res.status == "recycled":
+        return "Отправлено в Корзину."
+    if res.status == "deleted":
+        return f"Удалено безвозвратно (объектов: {res.deleted_count})."
+    if res.status == "partial":
+        return f"Частично очищено: удалено {res.deleted_count}, пропущено {res.skipped_count} ({res.error})."
+    return f"Не выполнено [{res.status}]: {res.error}"
 
 
-def clean_item(item: ClassifiedItem) -> None:
-    if item.path.lower() == "c:\\$recycle.bin":
-        subprocess.run(
-            ["powershell", "-NoProfile", "-Command", "Clear-RecycleBin -DriveLetter C -Force -ErrorAction SilentlyContinue"],
-            check=False,
-        )
-        return
-    if os.path.isfile(item.path):
-        try:
-            os.chmod(item.path, stat.S_IWRITE)
-        except OSError:
-            pass
-        os.remove(item.path)
-        return
-    if os.path.isdir(item.path):
-        if item.path.lower().endswith("\\temp"):
-            for entry in os.scandir(item.path):
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        shutil.rmtree(entry.path, onerror=_on_rm_error)
-                    else:
-                        try:
-                            os.chmod(entry.path, stat.S_IWRITE)
-                        except OSError:
-                            pass
-                        os.remove(entry.path)
-                except OSError:
-                    pass
-        else:
-            shutil.rmtree(item.path, onerror=_on_rm_error)
-
-
-def _flush_stdin() -> None:
-    if sys.platform == "win32":
-        import msvcrt
-        while msvcrt.kbhit():
-            msvcrt.getch()
-
-
-def run_safe_cleanup(items: list[ClassifiedItem]) -> None:
+def run_safe_cleanup(items: list[ClassifiedItem], permanent: bool = False) -> None:
     cleanable = [x for x in items if x.auto_cleanable]
     if not cleanable:
         print("\nНет элементов для автоматической безопасной очистки.")
         return
-    print("\n--- Безопасная очистка (требуется подтверждение для каждого пункта) ---")
+    mode_txt = "БЕЗВОЗВРАТНО" if permanent else "в Корзину"
+    print(f"\n--- Безопасная очистка ({mode_txt}, требуется подтверждение для каждого пункта) ---")
     for item in cleanable:
         _flush_stdin()
-        ans = input(f"Удалить {item.path} ({fmt_gb(item.size_bytes).strip()})? [y/N]: ").strip().lower()
+        kind_note = " [КАТАЛОГ с содержимым]" if item.kind == "dir" else ""
+        ans = input(f"Удалить{kind_note} {item.path} ({fmt_gb(item.size_bytes).strip()})? [y/N]: ").strip().lower()
         if ans == "y":
-            try:
-                clean_item(item)
-                print("  Очищено.")
-            except OSError as exc:
-                print(f"  Не удалось очистить: {exc}")
+            res = delete_path(item.path, item.safety, permanent=permanent, allow_dir_delete=(item.kind == "dir"))
+            print(" ", _format_delete_result(res))
 
 
-def run_interactive_menu(scan: ScanResult, grouped: dict[str, list[ClassifiedItem]], html_path: str | None) -> None:
+def run_interactive_menu(
+    scan: ScanResult,
+    grouped: dict[str, list[ClassifiedItem]],
+    html_path: str | None,
+    permanent: bool = False,
+) -> None:
     safe_items = grouped[SAFE]
     caution_items = grouped[CAUTION]
     indexed: list[ClassifiedItem] = []
+    mode_txt = "БЕЗВОЗВРАТНО (--permanent)" if permanent else "в Корзину (по умолчанию)"
 
-    print("\n================ МЕНЮ ОЧИСТКИ ================")
+    print(f"\n================ МЕНЮ ОЧИСТКИ [{mode_txt}] ================")
     if safe_items:
         print("🟢 Безопасно удалить (SAFE):")
         for item in safe_items:
@@ -244,7 +213,7 @@ def run_interactive_menu(scan: ScanResult, grouped: dict[str, list[ClassifiedIte
 
     while True:
         print("\nДействия:")
-        print("  [A] Очистить всё из 🟢 SAFE")
+        print(f"  [A] Очистить всё из 🟢 SAFE ({mode_txt})")
         print("  [номера через запятую, напр. 1,3,5] Удалить выбранные пункты")
         if html_path:
             print("  [H] Открыть HTML-отчёт в браузере")
@@ -268,11 +237,13 @@ def run_interactive_menu(scan: ScanResult, grouped: dict[str, list[ClassifiedIte
             confirm = input(f"Подтвердите очистку всех пунктов SAFE ({fmt_gb(total_safe).strip()}) [y/N]: ").strip().lower()
             if confirm == "y":
                 for item in safe_items:
-                    try:
-                        clean_item(item)
-                        print(f"  Очищено: {item.path}")
-                    except OSError as exc:
-                        print(f"  Пропущено ({exc}): {item.path}")
+                    res = delete_path(
+                        item.path,
+                        item.safety,
+                        permanent=permanent,
+                        allow_dir_delete=(item.kind == "dir"),
+                    )
+                    print(f"  {item.path}: {_format_delete_result(res)}")
                 _, _, new_free = get_disk_usage(scan.drive)
                 print(f"\nСвободно на {scan.drive}: {fmt_gb(new_free).strip()} (было {fmt_gb(scan.free_bytes).strip()})")
             continue
@@ -297,15 +268,18 @@ def run_interactive_menu(scan: ScanResult, grouped: dict[str, list[ClassifiedIte
         total_sel = sum(x.size_bytes for x in selected)
         print("Выбрано:")
         for item in selected:
-            print(f"  - {item.path} ({fmt_gb(item.size_bytes).strip()})")
-        confirm = input(f"Удалить выбранное ({fmt_gb(total_sel).strip()})? [y/N]: ").strip().lower()
+            tag = " [КАТАЛОГ]" if item.kind == "dir" else ""
+            print(f"  - {item.path}{tag} ({fmt_gb(item.size_bytes).strip()})")
+        confirm = input(f"Удалить выбранное ({fmt_gb(total_sel).strip()}, {mode_txt})? [y/N]: ").strip().lower()
         if confirm == "y":
             for item in selected:
-                try:
-                    clean_item(item)
-                    print(f"  Очищено: {item.path}")
-                except OSError as exc:
-                    print(f"  Ошибка ({exc}): {item.path}")
+                res = delete_path(
+                    item.path,
+                    item.safety,
+                    permanent=permanent,
+                    allow_dir_delete=(item.kind == "dir"),
+                )
+                print(f"  {item.path}: {_format_delete_result(res)}")
             _, _, new_free = get_disk_usage(scan.drive)
             print(f"\nСвободно на {scan.drive}: {fmt_gb(new_free).strip()} (было {fmt_gb(scan.free_bytes).strip()})")
 
@@ -320,6 +294,7 @@ def main() -> None:
     parser.add_argument("--open-html", action="store_true", help="Открыть HTML-отчёт в браузере")
     parser.add_argument("--json", help="Сохранить отчёт в JSON")
     parser.add_argument("--clean-safe", action="store_true", help="Интерактивно очистить безопасные категории")
+    parser.add_argument("--permanent", action="store_true", help="Удалять безвозвратно вместо отправки в Корзину")
     parser.add_argument("--interactive", action="store_true", help="Открыть интерактивное меню очистки после сканирования")
     parser.add_argument("--wait", action="store_true", help="Ждать нажатия Enter перед выходом")
     args = parser.parse_args()
@@ -343,9 +318,9 @@ def main() -> None:
         export_json(args.json, scan, grouped)
         print(f"JSON-отчёт сохранён: {args.json}")
     if args.clean_safe:
-        run_safe_cleanup(grouped[SAFE])
+        run_safe_cleanup(grouped[SAFE], permanent=args.permanent)
     if args.interactive:
-        run_interactive_menu(scan, grouped, args.html)
+        run_interactive_menu(scan, grouped, args.html, permanent=args.permanent)
     elif args.wait:
         _flush_stdin()
         input("\nГотово! Нажмите Enter для выхода...")

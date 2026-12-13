@@ -84,11 +84,11 @@ KNOWN_TAG_RULES: dict[str, tuple[str, str, str, str, bool]] = {
         True,
     ),
     "dot_cache": (
-        SAFE,
+        CAUTION,
         "Пользовательский .cache",
-        "Кэши инструментов и ML-моделей (~/.cache).",
-        "Безопасно удалить; нужные файлы скачаются повторно.",
-        True,
+        "Кэши инструментов, pip/uv/huggingface и ML-моделей (~/.cache).",
+        "Откройте папку в Проводнике и проверьте содержимое перед удалением.",
+        False,
     ),
     "nuget_cache": (
         SAFE,
@@ -149,8 +149,35 @@ KNOWN_TAG_RULES: dict[str, tuple[str, str, str, str, bool]] = {
 }
 
 
+def _is_critical_system_path(p_low: str) -> bool:
+    windir = os.path.normpath(os.environ.get("WINDIR", r"C:\Windows")).lower()
+    win_temp = os.path.join(windir, "temp")
+    if p_low == windir or (p_low.startswith(windir + "\\") and not p_low.startswith(win_temp + "\\")):
+        return True
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+        base = os.environ.get(env_key, "")
+        if base:
+            base_low = os.path.normpath(base).lower()
+            if p_low == base_low or p_low.startswith(base_low + "\\"):
+                return True
+    critical_markers = (
+        "\\windows\\",
+        "\\program files\\",
+        "\\program files (x86)\\",
+        "\\programdata\\",
+        "\\system volume information\\",
+        "\\$windows.~bt\\",
+        "\\$windows.~ws\\",
+        "\\recovery\\",
+        "\\boot\\",
+    )
+    if "\\windows\\temp\\" in p_low:
+        return False
+    return any(marker in p_low for marker in critical_markers)
+
+
 def classify_file(item: ScanItem) -> ClassifiedItem:
-    p_low = item.path.lower()
+    p_low = os.path.normpath(item.path).lower()
     name = os.path.basename(p_low)
 
     if name in {"pagefile.sys", "hiberfil.sys", "swapfile.sys"}:
@@ -176,7 +203,24 @@ def classify_file(item: ScanItem) -> ClassifiedItem:
             auto_cleanable=True,
         )
 
-    if "\\appdata\\local\\temp\\" in p_low or "\\windows\\temp\\" in p_low:
+    if _is_critical_system_path(p_low):
+        return ClassifiedItem(
+            path=item.path,
+            size_bytes=item.size_bytes,
+            kind="file",
+            safety=KEEP,
+            category="Программа / система",
+            explanation="Файл в критическом системном каталоге Windows / Program Files / ProgramData.",
+            action_hint="Не удалять вручную; используйте штатную деинсталляцию или очистку Windows.",
+        )
+
+    user_temp = os.path.normpath(os.environ.get("TEMP", "")).lower()
+    win_temp = os.path.normpath(os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Temp")).lower()
+    if (
+        (user_temp and p_low.startswith(user_temp + "\\"))
+        or (win_temp and p_low.startswith(win_temp + "\\"))
+        or "\\appdata\\local\\temp\\" in p_low
+    ):
         return ClassifiedItem(
             path=item.path,
             size_bytes=item.size_bytes,
@@ -184,31 +228,8 @@ def classify_file(item: ScanItem) -> ClassifiedItem:
             safety=SAFE,
             category="Временный файл",
             explanation="Крупный временный файл в папке Temp.",
-            action_hint="Безопасно удалить.",
+            action_hint="Безопасно отправить в Корзину или очистить.",
             auto_cleanable=True,
-        )
-
-    if name.endswith((".log", ".pml", ".dmp", ".tmp", ".bak")):
-        return ClassifiedItem(
-            path=item.path,
-            size_bytes=item.size_bytes,
-            kind="file",
-            safety=SAFE,
-            category="Лог / дамп",
-            explanation="Крупный файл журнала, трассировки (Procmon) или дамп памяти.",
-            action_hint="Обычно безопасно удалить, если отладка завершена.",
-            auto_cleanable=False,
-        )
-
-    if name.endswith((".iso", ".rar", ".zip", ".7z", ".msi", ".exe")):
-        return ClassifiedItem(
-            path=item.path,
-            size_bytes=item.size_bytes,
-            kind="file",
-            safety=CAUTION,
-            category="Архив / образ / установщик",
-            explanation="Крупный архив, образ диска или дистрибутив программы.",
-            action_hint="Удалить, если уже распакован или установлен.",
         )
 
     if name.endswith(".vhdx"):
@@ -230,18 +251,29 @@ def classify_file(item: ScanItem) -> ClassifiedItem:
             safety=CAUTION,
             category="Веса нейросети",
             explanation="Файл локальной ML/LLM-модели.",
-            action_hint="Удалить, если модель больше не используется.",
+            action_hint="Удалить в Корзину, если модель больше не используется.",
         )
 
-    if "\\program files" in p_low or "\\windows\\" in p_low:
+    if name.endswith((".log", ".pml", ".dmp", ".tmp", ".bak")):
         return ClassifiedItem(
             path=item.path,
             size_bytes=item.size_bytes,
             kind="file",
-            safety=KEEP,
-            category="Программа / система",
-            explanation="Файл установленного приложения, игры или Windows.",
-            action_hint="Удалять только через штатную деинсталляцию программы.",
+            safety=CAUTION,
+            category="Лог / дамп / резервная копия",
+            explanation="Крупный файл журнала, трассировки, дампа или резервной копии.",
+            action_hint="Проверьте, не нужен ли файл для отладки или восстановления, перед отправкой в Корзину.",
+        )
+
+    if name.endswith((".iso", ".rar", ".zip", ".7z", ".msi", ".exe")):
+        return ClassifiedItem(
+            path=item.path,
+            size_bytes=item.size_bytes,
+            kind="file",
+            safety=CAUTION,
+            category="Архив / образ / установщик",
+            explanation="Крупный архив, образ диска или дистрибутив программы.",
+            action_hint="Отправить в Корзину, если уже распакован или установлен.",
         )
 
     return ClassifiedItem(
@@ -276,13 +308,23 @@ def classify_dev_artifact(item: ScanItem) -> ClassifiedItem:
             explanation="Виртуальное окружение Python.",
             action_hint="Можно удалить в неактивных проектах.",
         )
+    if item.label == "target":
+        return ClassifiedItem(
+            path=item.path,
+            size_bytes=item.size_bytes,
+            kind="dir",
+            safety=CAUTION,
+            category="Артефакт сборки (target)",
+            explanation="Папка target (часто кэш Rust/Cargo, но может быть пользовательской папкой).",
+            action_hint="Проверьте перед отправкой в Корзину.",
+        )
     return ClassifiedItem(
         path=item.path,
         size_bytes=item.size_bytes,
         kind="dir",
         safety=SAFE,
-        category=f"Артефакт сборки ({item.label})",
-        explanation="Кэш компиляции или промежуточные файлы сборки.",
+        category=f"Кэш Python ({item.label})",
+        explanation="Кэш байт-кода __pycache__.",
         action_hint="Безопасно удалить.",
         auto_cleanable=True,
     )

@@ -1,8 +1,6 @@
 import ctypes
-from ctypes import wintypes
+import datetime
 import os
-import shutil
-import stat
 import subprocess
 import sys
 import threading
@@ -11,6 +9,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from agent import export_html
 from classifier import CAUTION, KEEP, SAFE, ClassifiedItem, classify_results
+from deleter import DeleteResult, delete_path
 from scanner import ScanItem, ScanResult, find_duplicates, get_disk_usage, scan_drive
 from win_tweaks import (
     PerfTweak,
@@ -22,90 +21,6 @@ from win_tweaks import (
     is_admin,
     run_win_clean_task,
 )
-
-FO_DELETE = 3
-FOF_SILENT = 0x0004
-FOF_NOCONFIRMATION = 0x0010
-FOF_ALLOWUNDO = 0x0040
-FOF_NOERRORUI = 0x0400
-
-
-class SHFILEOPSTRUCTW(ctypes.Structure):
-    _fields_ = [
-        ("hwnd", wintypes.HWND),
-        ("wFunc", wintypes.UINT),
-        ("pFrom", wintypes.LPCWSTR),
-        ("pTo", wintypes.LPCWSTR),
-        ("fFlags", wintypes.WORD),
-        ("fAnyOperationsAborted", wintypes.BOOL),
-        ("hNameMappings", ctypes.c_void_p),
-        ("lpszProgressTitle", wintypes.LPCWSTR),
-    ]
-
-
-def send_to_recycle_bin(path: str) -> None:
-    op = SHFILEOPSTRUCTW()
-    op.hwnd = None
-    op.wFunc = FO_DELETE
-    op.pFrom = path + "\0\0"
-    op.pTo = None
-    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
-    op.fAnyOperationsAborted = False
-    op.hNameMappings = None
-    op.lpszProgressTitle = None
-    res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
-    if res != 0:
-        raise OSError(f"SHFileOperationW failed with code {res}")
-
-
-def _on_rm_error(func, path, exc_info):
-    try:
-        os.chmod(path, stat.S_IWRITE)
-        func(path)
-    except OSError:
-        pass
-
-
-def delete_item(item: ClassifiedItem) -> str:
-    if item.path.lower() == "c:\\$recycle.bin":
-        subprocess.run(
-            ["powershell", "-NoProfile", "-Command", "Clear-RecycleBin -DriveLetter C -Force -ErrorAction SilentlyContinue"],
-            check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        return "deleted"
-
-    if item.safety != SAFE:
-        send_to_recycle_bin(item.path)
-        return "recycled"
-
-    if os.path.isfile(item.path):
-        try:
-            os.chmod(item.path, stat.S_IWRITE)
-        except OSError:
-            pass
-        os.remove(item.path)
-        return "deleted"
-
-    if os.path.isdir(item.path):
-        if item.path.lower().endswith("\\temp"):
-            for entry in os.scandir(item.path):
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        shutil.rmtree(entry.path, onerror=_on_rm_error)
-                    else:
-                        try:
-                            os.chmod(entry.path, stat.S_IWRITE)
-                        except OSError:
-                            pass
-                        os.remove(entry.path)
-                except OSError:
-                    pass
-        else:
-            shutil.rmtree(item.path, onerror=_on_rm_error)
-        return "deleted"
-
-    return "skipped"
 
 
 def fmt_size(size_bytes: int) -> str:
@@ -314,12 +229,18 @@ class DiskCleanerApp(tk.Tk):
         btm.pack(fill="x")
 
         self.selected_label = ttk.Label(
-            btm, text="Выбрано: 0 (0.0 МБ)  |  SAFE удаляются напрямую, остальные — в Корзину"
+            btm, text="Выбрано: 0 (0.0 МБ)  |  По умолчанию — в Корзину · KEEP защищены"
         )
         self.selected_label.pack(side="left")
 
-        self.delete_btn = ttk.Button(btm, text="Удалить выбранное", command=self.delete_selected)
-        self.delete_btn.pack(side="right")
+        self.perm_delete_btn = ttk.Button(
+            btm, text="Удалить безвозвратно", command=lambda: self.delete_selected(permanent=True)
+        )
+        self.perm_delete_btn.pack(side="right")
+        self.delete_btn = ttk.Button(
+            btm, text="Отправить в Корзину", command=lambda: self.delete_selected(permanent=False)
+        )
+        self.delete_btn.pack(side="right", padx=(0, 6))
         ttk.Button(btm, text="Открыть в Проводнике", command=self.open_in_explorer).pack(side="right", padx=(0, 6))
         ttk.Button(btm, text="Сохранить HTML-отчёт", command=self.save_html_report).pack(side="right", padx=(0, 6))
 
@@ -359,9 +280,13 @@ class DiskCleanerApp(tk.Tk):
         self._refresh_disk_label()
         self._populate_tree()
         self._update_selected_label()
+        skipped_note = f" Пропущено каталогов: {len(res.skipped_dirs)}." if res.skipped_dirs else ""
         self.detail_title.config(
-            text=f"Готово: найдено {len(items)} объектов. Выделяйте строки мышью (с Ctrl или Shift)."
+            text=f"Готово: найдено {len(items)} объектов.{skipped_note} Выделяйте строки мышью (с Ctrl или Shift)."
         )
+        if res.skipped_dirs:
+            sample = "; ".join(f"{p} ({r})" for p, r in res.skipped_dirs[:3])
+            self.detail_hint.config(text=f"Примеры пропущенных каталогов: {sample}")
 
     def save_html_report(self) -> None:
         if not self.last_scan or not self.last_grouped:
@@ -408,9 +333,9 @@ class DiskCleanerApp(tk.Tk):
         item = self.iid_to_item.get(sel[-1])
         if not item:
             return
-        mode = "удалится напрямую" if item.safety == SAFE else "отправится в Корзину"
+        mode = "удаление заблокировано (KEEP)" if item.safety == KEEP else "по умолчанию в Корзину"
         self.detail_title.config(text=f"{item.category} ({fmt_size(item.size_bytes)}) — {item.explanation}")
-        self.detail_hint.config(text=f"Совет: {item.action_hint} | При удалении: {mode}.")
+        self.detail_hint.config(text=f"Совет: {item.action_hint} | Режим: {mode}.")
 
     def select_all_safe(self) -> None:
         safe_iids = [iid for iid, item in self.iid_to_item.items() if item.safety == SAFE]
@@ -425,7 +350,7 @@ class DiskCleanerApp(tk.Tk):
         selected = self._get_selected_items()
         total = sum(x.size_bytes for x in selected)
         self.selected_label.config(
-            text=f"Выбрано: {len(selected)} ({fmt_size(total)})  |  SAFE удаляются напрямую, остальные — в Корзину"
+            text=f"Выбрано: {len(selected)} ({fmt_size(total)})  |  По умолчанию — в Корзину · KEEP защищены"
         )
 
     def open_in_explorer(self) -> None:
@@ -436,7 +361,7 @@ class DiskCleanerApp(tk.Tk):
         if item and os.path.exists(item.path):
             subprocess.Popen(["explorer", "/select,", os.path.normpath(item.path)])
 
-    def delete_selected(self) -> None:
+    def delete_selected(self, permanent: bool = False) -> None:
         if self.is_busy:
             return
         selected = self._get_selected_items()
@@ -444,43 +369,65 @@ class DiskCleanerApp(tk.Tk):
             messagebox.showinfo("Ничего не выбрано", "Выделите файлы или папки в таблице (можно с Ctrl/Shift).")
             return
 
-        direct = [x for x in selected if x.safety == SAFE]
-        recycled = [x for x in selected if x.safety != SAFE]
-        total = sum(x.size_bytes for x in selected)
+        keep_items = [x for x in selected if x.safety == KEEP]
+        allowed = [x for x in selected if x.safety != KEEP]
+        if not allowed:
+            messagebox.showwarning("Защита KEEP", "Выбранные объекты уровня KEEP защищены и не подлежат удалению.")
+            return
 
-        msg = (
-            f"Выбрано объектов: {len(selected)} (всего {fmt_size(total)})\n"
-            f"• Удалить напрямую (SAFE): {len(direct)}\n"
-            f"• Отправить в Корзину (CAUTION / KEEP): {len(recycled)}\n\n"
-            "Продолжить?"
-        )
+        dirs = [x for x in allowed if x.kind == "dir"]
+        total = sum(x.size_bytes for x in allowed)
+        action_name = "УДАЛИТЬ БЕЗВОЗВРАТНО" if permanent else "Отправить в Корзину"
+
+        msg = f"{action_name}: {len(allowed)} объектов (всего {fmt_size(total)})\n"
+        if keep_items:
+            msg += f"• Пропущено KEEP (защищено): {len(keep_items)}\n"
+        if dirs:
+            msg += f"• ВНИМАНИЕ: среди выбранного {len(dirs)} каталогов (удаляются вместе с содержимым, кроме Temp).\n"
+        msg += "\nПродолжить?"
+
         if not messagebox.askyesno("Подтверждение удаления", msg):
+            return
+        if permanent and not messagebox.askyesno(
+            "Повторное подтверждение",
+            "Безвозвратное удаление невозможно отменить через Корзину. Точно удалить навсегда?",
+        ):
             return
 
         self._set_busy(True)
 
         def worker() -> None:
             removed_paths: set[str] = set()
-            errors: list[str] = []
-            for item in selected:
-                try:
-                    delete_item(item)
+            report_lines: list[str] = []
+            for item in allowed:
+                res: DeleteResult = delete_path(
+                    item.path,
+                    item.safety,
+                    permanent=permanent,
+                    allow_dir_delete=(item.kind == "dir"),
+                )
+                if res.status in {"recycled", "deleted"}:
                     removed_paths.add(item.path)
-                except Exception as exc:
-                    errors.append(f"{item.path}: {exc}")
-            self.after(0, lambda: self._on_delete_done(removed_paths, errors))
+                    report_lines.append(f"OK [{res.status}]: {item.path}")
+                elif res.status == "partial":
+                    report_lines.append(
+                        f"Частично (удалено {res.deleted_count}, пропущено {res.skipped_count}): {item.path}"
+                    )
+                else:
+                    report_lines.append(f"Ошибка [{res.status}]: {item.path} — {res.error}")
+            self.after(0, lambda: self._on_delete_done(removed_paths, report_lines))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_delete_done(self, removed_paths: set[str], errors: list[str]) -> None:
+    def _on_delete_done(self, removed_paths: set[str], report_lines: list[str]) -> None:
         self._set_busy(False)
         self.all_items = [x for x in self.all_items if x.path not in removed_paths]
         self._populate_tree()
         self._refresh_disk_label()
-        if errors:
-            messagebox.showwarning("Завершено с пропусками", "\n".join(errors[:10]))
-        else:
-            messagebox.showinfo("Готово", f"Успешно обработано объектов: {len(removed_paths)}")
+        summary = "\n".join(report_lines[:15])
+        if len(report_lines) > 15:
+            summary += f"\n... и ещё {len(report_lines) - 15}"
+        messagebox.showinfo("Результат операции", summary or "Готово.")
 
     def _build_dups_tab(self) -> None:
         top = ttk.Frame(self.tab_dups)
@@ -502,14 +449,18 @@ class DiskCleanerApp(tk.Tk):
         wrap = ttk.Frame(self.tab_dups)
         wrap.pack(fill="both", expand=True)
 
-        cols = ("group", "size", "path")
+        cols = ("group", "keep", "size", "mtime", "path")
         self.dup_tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="extended")
         self.dup_tree.heading("group", text="Группа")
+        self.dup_tree.heading("keep", text="Пометка")
         self.dup_tree.heading("size", text="Размер")
+        self.dup_tree.heading("mtime", text="Изменён")
         self.dup_tree.heading("path", text="Путь к файлу (Ctrl/Shift + клик)")
-        self.dup_tree.column("group", width=80, anchor="center", stretch=False)
-        self.dup_tree.column("size", width=95, anchor="e", stretch=False)
-        self.dup_tree.column("path", width=780, anchor="w", stretch=True)
+        self.dup_tree.column("group", width=65, anchor="center", stretch=False)
+        self.dup_tree.column("keep", width=95, anchor="center", stretch=False)
+        self.dup_tree.column("size", width=85, anchor="e", stretch=False)
+        self.dup_tree.column("mtime", width=120, anchor="center", stretch=False)
+        self.dup_tree.column("path", width=600, anchor="w", stretch=True)
 
         sb = ttk.Scrollbar(wrap, orient="vertical", command=self.dup_tree.yview)
         self.dup_tree.configure(yscrollcommand=sb.set)
@@ -521,7 +472,15 @@ class DiskCleanerApp(tk.Tk):
         self.dup_status = ttk.Label(btm, text="Выберите папку для поиска точных дубликатов (по SHA-256).")
         self.dup_status.pack(side="left")
         ttk.Button(btm, text="Удалить выделенные в Корзину", command=self.delete_selected_dups).pack(side="right")
-        ttk.Button(btm, text="Выделить лишние копии", command=self.select_extra_dups).pack(side="right", padx=(0, 6))
+        ttk.Button(btm, text="Оставить выбранный (переключить)", command=self.toggle_keep_dup).pack(
+            side="right", padx=(0, 6)
+        )
+        ttk.Button(btm, text="Выделить копии (оставить старые)", command=lambda: self.select_extra_dups(keep_oldest=True)).pack(
+            side="right", padx=(0, 6)
+        )
+        ttk.Button(btm, text="Выделить копии (оставить новые)", command=lambda: self.select_extra_dups(keep_oldest=False)).pack(
+            side="right", padx=(0, 6)
+        )
 
     def _choose_dup_dir(self) -> None:
         chosen = filedialog.askdirectory(initialdir=self.dup_dir_var.get())
@@ -539,36 +498,77 @@ class DiskCleanerApp(tk.Tk):
         self.dup_status.config(text="Ищу дубликаты...")
         min_mb = int(self.dup_mb_var.get())
 
+        skipped: list[tuple[str, str]] = []
+
         def worker() -> None:
             try:
-                groups = find_duplicates(folder, min_mb=min_mb)
-                self.after(0, lambda: self._on_dup_done(groups))
+                groups = find_duplicates(folder, min_mb=min_mb, skipped_dirs=skipped)
+                self.after(0, lambda: self._on_dup_done(groups, skipped))
             except Exception as exc:
                 self.after(0, lambda: self._on_bg_error("Ошибка поиска дубликатов", str(exc)))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_dup_done(self, groups: list[list[ScanItem]]) -> None:
+    def _on_dup_done(self, groups: list[list[ScanItem]], skipped: list[tuple[str, str]]) -> None:
         self._set_busy(False)
         self.dup_groups = groups
+        self.dup_keep_paths: set[str] = set()
         self.dup_tree.delete(*self.dup_tree.get_children())
         self.dup_iid_map.clear()
         wasted = 0
         for idx, grp in enumerate(groups, start=1):
             wasted += grp[0].size_bytes * (len(grp) - 1)
             for item in grp:
-                iid = self.dup_tree.insert("", "end", values=(f"#{idx}", fmt_size(item.size_bytes), item.path))
+                mtime_str = "-"
+                if item.details and item.details.isdigit():
+                    mtime_str = datetime.datetime.fromtimestamp(int(item.details)).strftime("%Y-%m-%d %H:%M")
+                iid = self.dup_tree.insert("", "end", values=(f"#{idx}", "Не выбрано", fmt_size(item.size_bytes), mtime_str, item.path))
                 self.dup_iid_map[iid] = (idx, item)
-        self.dup_status.config(text=f"Найдено групп: {len(groups)} (можно освободить {fmt_size(wasted)})")
+        skip_txt = f" | Пропущено папок: {len(skipped)}" if skipped else ""
+        self.dup_status.config(text=f"Найдено групп: {len(groups)} (потенциально {fmt_size(wasted)}){skip_txt}")
 
-    def select_extra_dups(self) -> None:
-        seen_groups: set[int] = set()
+    def toggle_keep_dup(self) -> None:
+        sel = self.dup_tree.selection()
+        if not sel:
+            return
+        for iid in sel:
+            grp_idx, item = self.dup_iid_map[iid]
+            for other_iid, (o_grp, o_item) in self.dup_iid_map.items():
+                if o_grp == grp_idx:
+                    vals = list(self.dup_tree.item(other_iid, "values"))
+                    if other_iid == iid:
+                        self.dup_keep_paths.add(o_item.path)
+                        vals[1] = "ОСТАВИТЬ"
+                    else:
+                        self.dup_keep_paths.discard(o_item.path)
+                        vals[1] = "Копия"
+                    self.dup_tree.item(other_iid, values=vals)
+        to_select = [
+            iid for iid, (_, item) in self.dup_iid_map.items() if item.path not in self.dup_keep_paths
+        ]
+        self.dup_tree.selection_set(to_select)
+
+    def select_extra_dups(self, keep_oldest: bool = True) -> None:
+        by_group: dict[int, list[tuple[str, ScanItem]]] = {}
+        for iid, (grp_idx, item) in self.dup_iid_map.items():
+            by_group.setdefault(grp_idx, []).append((iid, item))
+
+        self.dup_keep_paths.clear()
         to_select = []
-        for iid, (grp_idx, _) in self.dup_iid_map.items():
-            if grp_idx not in seen_groups:
-                seen_groups.add(grp_idx)
-            else:
-                to_select.append(iid)
+        for grp_idx, pairs in by_group.items():
+            sorted_pairs = sorted(
+                pairs,
+                key=lambda x: int(x[1].details) if x[1].details.isdigit() else 0,
+                reverse=not keep_oldest,
+            )
+            keep_iid, keep_item = sorted_pairs[0]
+            self.dup_keep_paths.add(keep_item.path)
+            for iid, item in pairs:
+                vals = list(self.dup_tree.item(iid, "values"))
+                vals[1] = "ОСТАВИТЬ" if iid == keep_iid else "Копия"
+                self.dup_tree.item(iid, values=vals)
+                if iid != keep_iid:
+                    to_select.append(iid)
         self.dup_tree.selection_set(to_select)
 
     def delete_selected_dups(self) -> None:
@@ -584,21 +584,24 @@ class DiskCleanerApp(tk.Tk):
         self._set_busy(True)
 
         def worker() -> None:
-            removed = 0
+            results: list[str] = []
             for item in sel:
-                try:
-                    send_to_recycle_bin(item.path)
-                    removed += 1
-                except Exception:
-                    pass
-            self.after(0, lambda: self._on_dup_delete_done(removed))
+                res = delete_path(item.path, CAUTION, permanent=False, allow_dir_delete=False)
+                if res.status == "recycled":
+                    results.append(f"OK (в Корзину): {item.path}")
+                else:
+                    results.append(f"Ошибка [{res.status}]: {item.path} — {res.error}")
+            self.after(0, lambda: self._on_dup_delete_done(results))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_dup_delete_done(self, removed: int) -> None:
+    def _on_dup_delete_done(self, results: list[str]) -> None:
         self._set_busy(False)
         self._refresh_disk_label()
-        messagebox.showinfo("Готово", f"Отправлено в Корзину файлов: {removed}")
+        summary = "\n".join(results[:15])
+        if len(results) > 15:
+            summary += f"\n... и ещё {len(results) - 15}"
+        messagebox.showinfo("Результат отправки в Корзину", summary or "Готово.")
         self.start_dup_scan()
 
     def _build_win_tab(self) -> None:

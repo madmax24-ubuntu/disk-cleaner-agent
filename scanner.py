@@ -1,10 +1,12 @@
 import ctypes
+from ctypes import wintypes
 import hashlib
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+INVALID_FILE_SIZE = 0xFFFFFFFF
 
 
 @dataclass
@@ -27,15 +29,41 @@ class ScanResult:
     known_targets: list[ScanItem] = field(default_factory=list)
     large_files: list[ScanItem] = field(default_factory=list)
     dev_artifacts: list[ScanItem] = field(default_factory=list)
+    skipped_dirs: list[tuple[str, str]] = field(default_factory=list)
+
+
+def is_reparse_point_path(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+        attrs = getattr(st, "st_file_attributes", 0)
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+            return True
+        return os.path.islink(path)
+    except OSError:
+        return True
 
 
 def is_reparse_point(entry: os.DirEntry) -> bool:
     try:
         st = entry.stat(follow_symlinks=False)
         attrs = getattr(st, "st_file_attributes", 0)
-        return bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+        return bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT) or entry.is_symlink()
     except OSError:
         return True
+
+
+def get_allocated_size(path: str, fallback_size: int) -> int:
+    if os.name != "nt":
+        return fallback_size
+    try:
+        high = wintypes.DWORD(0)
+        ctypes.windll.kernel32.SetLastError(0)
+        low = ctypes.windll.kernel32.GetCompressedFileSizeW(ctypes.c_wchar_p(path), ctypes.byref(high))
+        if low == INVALID_FILE_SIZE and ctypes.windll.kernel32.GetLastError() != 0:
+            return fallback_size
+        return (high.value << 32) | low
+    except Exception:
+        return fallback_size
 
 
 def dir_size_and_scan(
@@ -45,8 +73,14 @@ def dir_size_and_scan(
     dev_artifacts: list[ScanItem] | None = None,
     collect_dev: bool = False,
     dir_cache: dict[str, int] | None = None,
+    skipped_dirs: list[tuple[str, str]] | None = None,
 ) -> int:
-    key = root.lower()
+    if is_reparse_point_path(root):
+        if skipped_dirs is not None:
+            skipped_dirs.append((root, "reparse point / symlink"))
+        return 0
+
+    key = os.path.normpath(root).lower()
     if dir_cache is not None and key in dir_cache:
         return dir_cache[key]
 
@@ -57,7 +91,7 @@ def dir_size_and_scan(
 
     while stack:
         current, visited = stack.pop()
-        curr_key = current.lower()
+        curr_key = os.path.normpath(current).lower()
         if visited:
             sub_total = post_stack.pop()[1]
             if dir_cache is not None:
@@ -87,16 +121,23 @@ def dir_size_and_scan(
                 for entry in it:
                     try:
                         if entry.is_file(follow_symlinks=False):
-                            sz = entry.stat(follow_symlinks=False).st_size
+                            st = entry.stat(follow_symlinks=False)
+                            sz = st.st_size
+                            if entry.name.lower().endswith(".vhdx"):
+                                sz = get_allocated_size(entry.path, sz)
                             local_files_sum += sz
                             if sz >= min_file_bytes:
                                 large_files.append(
                                     ScanItem(path=entry.path, size_bytes=sz, kind="file")
                                 )
-                        elif entry.is_dir(follow_symlinks=False) and not is_reparse_point(entry):
+                        elif entry.is_dir(follow_symlinks=False):
+                            if is_reparse_point(entry):
+                                if skipped_dirs is not None:
+                                    skipped_dirs.append((entry.path, "reparse point / symlink"))
+                                continue
                             if collect_dev and dev_artifacts is not None and entry.name in dev_names:
                                 sub_sz = dir_size_and_scan(
-                                    entry.path, min_file_bytes, large_files, None, False, dir_cache
+                                    entry.path, min_file_bytes, large_files, None, False, dir_cache, skipped_dirs
                                 )
                                 local_files_sum += sub_sz
                                 if sub_sz >= 200 * 1024 * 1024:
@@ -105,10 +146,13 @@ def dir_size_and_scan(
                                     )
                             else:
                                 stack.append((entry.path, False))
-                    except OSError:
+                    except OSError as exc:
+                        if skipped_dirs is not None:
+                            skipped_dirs.append((entry.path, str(exc)))
                         continue
-        except OSError:
-            pass
+        except OSError as exc:
+            if skipped_dirs is not None:
+                skipped_dirs.append((current, str(exc)))
 
         parent_path, parent_sum = post_stack[-1]
         post_stack[-1] = (parent_path, parent_sum + local_files_sum)
@@ -129,7 +173,7 @@ def get_disk_usage(drive: str) -> tuple[int, int, int]:
 def get_recycle_bin_size(drive: str = "C:\\") -> int:
     total = 0
     rb = Path(f"{drive}$Recycle.Bin")
-    if rb.exists():
+    if rb.exists() and not is_reparse_point_path(str(rb)):
         total = dir_size_and_scan(str(rb), 10**15, [])
     return total
 
@@ -156,44 +200,56 @@ def scan_drive(
     large_files: list[ScanItem] = []
     dev_artifacts: list[ScanItem] = []
     dir_cache: dict[str, int] = {}
+    skipped_dirs: list[tuple[str, str]] = []
+
+    windir = os.environ.get("WINDIR", os.path.join(drive, "Windows"))
+    win_name = os.path.basename(os.path.normpath(windir)).lower()
+    sys_drive = os.environ.get("SystemDrive", "C:").lower()
+    is_sys_drive = drive[0:2].lower() == sys_drive
+    pdata = os.environ.get("ProgramData", os.path.join(drive, "ProgramData"))
 
     try:
         with os.scandir(drive) as it:
             for entry in it:
                 try:
                     if entry.is_file(follow_symlinks=False):
-                        sz = entry.stat(follow_symlinks=False).st_size
+                        st = entry.stat(follow_symlinks=False)
+                        sz = st.st_size
+                        if entry.name.lower().endswith(".vhdx"):
+                            sz = get_allocated_size(entry.path, sz)
                         if sz >= min_file_bytes:
                             large_files.append(ScanItem(path=entry.path, size_bytes=sz, kind="file"))
-                    elif entry.is_dir(follow_symlinks=False) and not is_reparse_point(entry):
-                        if skip_windows and entry.name.lower() == "windows":
+                    elif entry.is_dir(follow_symlinks=False):
+                        if is_reparse_point(entry):
+                            skipped_dirs.append((entry.path, "reparse point / symlink"))
+                            continue
+                        if skip_windows and is_sys_drive and entry.name.lower() == win_name:
                             continue
                         collect_dev = entry.name.lower() in {"users", "projects", "dev", "work"}
                         sz = dir_size_and_scan(
-                            entry.path, min_file_bytes, large_files, dev_artifacts, collect_dev, dir_cache
+                            entry.path, min_file_bytes, large_files, dev_artifacts, collect_dev, dir_cache, skipped_dirs
                         )
                         if sz >= min_dir_bytes:
                             result.root_dirs.append(ScanItem(path=entry.path, size_bytes=sz, kind="dir"))
-                except OSError:
+                except OSError as exc:
+                    skipped_dirs.append((entry.path, str(exc)))
                     continue
-    except OSError:
-        pass
+    except OSError as exc:
+        skipped_dirs.append((drive, str(exc)))
 
     user_profile = os.environ.get("USERPROFILE", "")
     local_appdata = os.environ.get("LOCALAPPDATA", "")
     roaming_appdata = os.environ.get("APPDATA", "")
-    sys_drive = os.environ.get("SystemDrive", "C:").lower()
-    is_sys_drive = drive[0:2].lower() == sys_drive
 
     known_paths: list[tuple[str, str]] = []
     if is_sys_drive:
         known_paths = [
             (os.environ.get("TEMP", ""), "user_temp"),
-            ("C:\\Windows\\Temp", "win_temp"),
-            ("C:\\Windows\\SoftwareDistribution\\Download", "win_update"),
-            ("C:\\$GetCurrent", "win_upgrade"),
-            ("C:\\Windows.old", "win_old"),
-            ("C:\\ProgramData\\Package Cache", "pkg_cache"),
+            (os.path.join(windir, "Temp"), "win_temp"),
+            (os.path.join(windir, "SoftwareDistribution", "Download"), "win_update"),
+            (os.path.join(drive, "$GetCurrent"), "win_upgrade"),
+            (os.path.join(drive, "Windows.old"), "win_old"),
+            (os.path.join(pdata, "Package Cache"), "pkg_cache"),
             (os.path.join(local_appdata, "npm-cache"), "npm_cache"),
             (os.path.join(roaming_appdata, "npm-cache"), "npm_cache"),
             (os.path.join(local_appdata, "pip", "cache"), "pip_cache"),
@@ -210,14 +266,14 @@ def scan_drive(
         ]
 
     for p, tag in known_paths:
-        if p and os.path.exists(p):
-            sz = dir_size_and_scan(p, 10**15, [], None, False, dir_cache)
+        if p and os.path.exists(p) and not is_reparse_point_path(p):
+            sz = dir_size_and_scan(p, 10**15, [], None, False, dir_cache, skipped_dirs)
             if sz >= 50 * 1024 * 1024:
                 result.known_targets.append(
                     ScanItem(path=p, size_bytes=sz, kind="dir", label=tag)
                 )
 
-    rb_key = f"{drive.lower()}$recycle.bin"
+    rb_key = os.path.normpath(f"{drive}$Recycle.Bin").lower()
     rb_size = dir_cache.get(rb_key)
     if rb_size is None:
         rb_size = get_recycle_bin_size(drive)
@@ -226,26 +282,35 @@ def scan_drive(
             ScanItem(path=f"{drive}$Recycle.Bin", size_bytes=rb_size, kind="dir", label="recycle_bin")
         )
 
-    if is_sys_drive and user_profile and os.path.exists(user_profile):
+    if is_sys_drive and user_profile and os.path.exists(user_profile) and not is_reparse_point_path(user_profile):
         try:
             with os.scandir(user_profile) as it:
                 for entry in it:
                     if entry.is_dir(follow_symlinks=False) and not is_reparse_point(entry):
-                        sz = dir_size_and_scan(entry.path, 10**15, [], None, False, dir_cache)
+                        sz = dir_size_and_scan(entry.path, 10**15, [], None, False, dir_cache, skipped_dirs)
                         if sz >= min_dir_bytes:
                             result.user_dirs.append(ScanItem(path=entry.path, size_bytes=sz, kind="dir"))
-        except OSError:
-            pass
+        except OSError as exc:
+            skipped_dirs.append((user_profile, str(exc)))
 
     seen_files: dict[str, ScanItem] = {}
     for f in large_files:
-        seen_files[f.path.lower()] = f
+        seen_files[os.path.normpath(f.path).lower()] = f
+
+    seen_dev: dict[str, ScanItem] = {}
+    for d in dev_artifacts:
+        seen_dev[os.path.normpath(d.path).lower()] = d
+
+    seen_skipped: dict[str, str] = {}
+    for sp, reason in skipped_dirs:
+        seen_skipped[os.path.normpath(sp).lower()] = reason
 
     result.root_dirs.sort(key=lambda x: x.size_bytes, reverse=True)
     result.user_dirs.sort(key=lambda x: x.size_bytes, reverse=True)
     result.known_targets.sort(key=lambda x: x.size_bytes, reverse=True)
     result.large_files = sorted(seen_files.values(), key=lambda x: x.size_bytes, reverse=True)
-    result.dev_artifacts = sorted(dev_artifacts, key=lambda x: x.size_bytes, reverse=True)
+    result.dev_artifacts = sorted(seen_dev.values(), key=lambda x: x.size_bytes, reverse=True)
+    result.skipped_dirs = sorted(seen_skipped.items(), key=lambda x: x[0])
     return result
 
 
@@ -260,50 +325,87 @@ def _file_hash(path: str, partial: bool = False) -> str:
     return h.hexdigest()
 
 
-def find_duplicates(root: str, min_mb: int = 10) -> list[list[ScanItem]]:
+def _is_within_root(root_real: str, candidate: str) -> bool:
+    try:
+        cand_real = os.path.realpath(candidate)
+        return os.path.commonpath([root_real, cand_real]) == root_real
+    except (ValueError, OSError):
+        return False
+
+
+def find_duplicates(
+    root: str,
+    min_mb: int = 10,
+    skipped_dirs: list[tuple[str, str]] | None = None,
+) -> list[list[ScanItem]]:
+    if not os.path.isdir(root) or is_reparse_point_path(root):
+        if skipped_dirs is not None:
+            skipped_dirs.append((root, "reparse point / symlink or invalid directory"))
+        return []
+
+    root_real = os.path.realpath(root)
     min_bytes = min_mb * 1024 * 1024
-    by_size: dict[int, list[str]] = {}
+    by_size: dict[int, list[tuple[str, float]]] = {}
     stack = [root]
 
     while stack:
         current = stack.pop()
+        if not _is_within_root(root_real, current):
+            if skipped_dirs is not None:
+                skipped_dirs.append((current, "outside selected root"))
+            continue
         try:
             with os.scandir(current) as it:
                 for entry in it:
                     try:
                         if entry.is_file(follow_symlinks=False):
-                            sz = entry.stat(follow_symlinks=False).st_size
-                            if sz >= min_bytes:
-                                by_size.setdefault(sz, []).append(entry.path)
-                        elif entry.is_dir(follow_symlinks=False) and not is_reparse_point(entry):
+                            if not _is_within_root(root_real, entry.path):
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            if st.st_size >= min_bytes:
+                                by_size.setdefault(st.st_size, []).append((entry.path, st.st_mtime))
+                        elif entry.is_dir(follow_symlinks=False):
+                            if is_reparse_point(entry) or not _is_within_root(root_real, entry.path):
+                                if skipped_dirs is not None:
+                                    skipped_dirs.append((entry.path, "reparse point / outside root"))
+                                continue
                             stack.append(entry.path)
-                    except OSError:
+                    except OSError as exc:
+                        if skipped_dirs is not None:
+                            skipped_dirs.append((entry.path, str(exc)))
                         continue
-        except OSError:
+        except OSError as exc:
+            if skipped_dirs is not None:
+                skipped_dirs.append((current, str(exc)))
             continue
 
     groups: list[list[ScanItem]] = []
-    for sz, paths in by_size.items():
-        if len(paths) < 2:
+    for sz, entries in by_size.items():
+        if len(entries) < 2:
             continue
-        by_partial: dict[str, list[str]] = {}
-        for p in paths:
+        by_partial: dict[str, list[tuple[str, float]]] = {}
+        for p, mtime in entries:
             try:
-                by_partial.setdefault(_file_hash(p, partial=True), []).append(p)
+                by_partial.setdefault(_file_hash(p, partial=True), []).append((p, mtime))
             except OSError:
                 continue
-        for p_paths in by_partial.values():
-            if len(p_paths) < 2:
+        for p_entries in by_partial.values():
+            if len(p_entries) < 2:
                 continue
-            by_full: dict[str, list[str]] = {}
-            for p in p_paths:
+            by_full: dict[str, list[tuple[str, float]]] = {}
+            for p, mtime in p_entries:
                 try:
-                    by_full.setdefault(_file_hash(p, partial=False), []).append(p)
+                    by_full.setdefault(_file_hash(p, partial=False), []).append((p, mtime))
                 except OSError:
                     continue
-            for full_paths in by_full.values():
-                if len(full_paths) > 1:
-                    groups.append([ScanItem(path=p, size_bytes=sz, kind="file") for p in sorted(full_paths)])
+            for full_entries in by_full.values():
+                if len(full_entries) > 1:
+                    groups.append(
+                        [
+                            ScanItem(path=p, size_bytes=sz, kind="file", details=f"{mtime:.0f}")
+                            for p, mtime in sorted(full_entries, key=lambda x: x[1])
+                        ]
+                    )
 
     groups.sort(key=lambda g: g[0].size_bytes * (len(g) - 1), reverse=True)
     return groups
