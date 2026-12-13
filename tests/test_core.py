@@ -172,6 +172,20 @@ class TestDeleter(unittest.TestCase):
                 res = deleter.delete_path(str(target), SAFE, permanent=False, allow_dir_delete=True)
                 self.assertEqual(res.status, "blocked")
 
+    def test_is_root_recycle_bin_only_matches_drive_root(self) -> None:
+        self.assertTrue(deleter.is_root_recycle_bin(r"C:\$Recycle.Bin"))
+        self.assertTrue(deleter.is_root_recycle_bin(r"D:\$Recycle.Bin"))
+        self.assertFalse(deleter.is_root_recycle_bin(r"C:\Users\foo\$Recycle.Bin"))
+
+    def test_permanent_delete_verifies_object_removed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sub = Path(tmp) / "still_there"
+            sub.mkdir()
+            with patch("deleter.shutil.rmtree"):
+                res = deleter.delete_path(str(sub), SAFE, permanent=True, allow_dir_delete=True)
+                self.assertEqual(res.status, "error")
+                self.assertIn("остался", res.error)
+
 
 class TestScanner(unittest.TestCase):
     def test_dir_size_and_duplicates(self) -> None:
@@ -256,6 +270,37 @@ class TestWinTweaksAudit(unittest.TestCase):
 
     def test_agent_flush_stdin_exists(self) -> None:
         self.assertTrue(callable(agent._flush_stdin))
+
+    def test_broken_reg_aborts_if_backup_fails(self) -> None:
+        with patch("win_tweaks._scan_broken_registry_paths", return_value=[(r"Software\Test", r"C:\missing.exe")]), patch(
+            "win_tweaks._run_cmd", return_value=(1, "access denied")
+        ), patch("win_tweaks.winreg.OpenKey") as mock_open:
+            msg = win_tweaks.run_win_clean_task("broken_reg")
+            self.assertIn("отменена", msg)
+            mock_open.assert_not_called()
+
+    def test_driver_grouping_by_original_name_and_numeric_version(self) -> None:
+        sample = (
+            "Published Name: oem1.inf\n"
+            "Original Name: nv_disp.inf\n"
+            "Provider Name: NVIDIA\n"
+            "Class Name: Display\n"
+            "Driver Version: 01/01/2024 9.0.10.0\n\n"
+            "Published Name: oem2.inf\n"
+            "Original Name: nv_disp.inf\n"
+            "Provider Name: NVIDIA\n"
+            "Class Name: Display\n"
+            "Driver Version: 01/01/2025 10.0.2.0\n\n"
+            "Published Name: oem3.inf\n"
+            "Original Name: nv_audio.inf\n"
+            "Provider Name: NVIDIA\n"
+            "Class Name: Display\n"
+            "Driver Version: 01/01/2023 1.0.0.1\n"
+        )
+        with patch("win_tweaks._run_cmd", return_value=(0, sample)):
+            old = win_tweaks._count_old_oem_drivers()
+            self.assertEqual(len(old), 1)
+            self.assertEqual(old[0][0], "oem1.inf")
 
     def test_windows_old_uses_native_cleanmgr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

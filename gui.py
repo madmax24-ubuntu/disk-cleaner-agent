@@ -79,6 +79,7 @@ class DiskCleanerApp(tk.Tk):
         self.iid_to_item: dict[str, ClassifiedItem] = {}
 
         self.dup_groups: list[list[ScanItem]] = []
+        self.dup_keep_paths: set[str] = set()
         self.dup_iid_map: dict[str, tuple[int, ScanItem]] = {}
 
         self.win_tasks: list[WinCleanTask] = []
@@ -574,12 +575,20 @@ class DiskCleanerApp(tk.Tk):
     def delete_selected_dups(self) -> None:
         if self.is_busy:
             return
-        sel = [self.dup_iid_map[iid][1] for iid in self.dup_tree.selection() if iid in self.dup_iid_map]
+        raw_sel = [self.dup_iid_map[iid][1] for iid in self.dup_tree.selection() if iid in self.dup_iid_map]
+        sel = [x for x in raw_sel if x.path not in self.dup_keep_paths]
+        protected_count = len(raw_sel) - len(sel)
         if not sel:
-            messagebox.showinfo("Ничего не выбрано", "Выделите файлы для удаления в Корзину.")
+            msg = (
+                "Все выделенные файлы отмечены как «ОСТАВИТЬ»."
+                if protected_count > 0
+                else "Выделите файлы для удаления в Корзину."
+            )
+            messagebox.showinfo("Ничего не выбрано", msg)
             return
         total = sum(x.size_bytes for x in sel)
-        if not messagebox.askyesno("Подтверждение", f"Отправить в Корзину {len(sel)} файлов ({fmt_size(total)})?"):
+        skip_note = f"\n• Пропущено (помечены ОСТАВИТЬ): {protected_count}" if protected_count > 0 else ""
+        if not messagebox.askyesno("Подтверждение", f"Отправить в Корзину {len(sel)} файлов ({fmt_size(total)})?{skip_note}"):
             return
         self._set_busy(True)
 

@@ -211,14 +211,26 @@ def _scan_broken_registry_paths() -> list[tuple[str, str]]:
     return broken
 
 
+def _parse_driver_version(ver_str: str) -> tuple[int, ...]:
+    ver_part = ver_str.strip().split()[0] if ver_str.strip() else ""
+    nums = []
+    for part in ver_part.split("."):
+        if part.isdigit():
+            nums.append(int(part))
+        else:
+            break
+    return tuple(nums)
+
+
 def _count_old_oem_drivers() -> list[tuple[str, str]]:
     code, out = _run_cmd(["pnputil", "/enum-drivers"])
     if code != 0:
         return []
     blocks = out.split("\n\n")
-    by_provider_class: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    by_package: dict[tuple[str, str, str], list[tuple[tuple[int, ...], str, str]]] = {}
     for b in blocks:
         inf = ""
+        orig = ""
         prov = ""
         cls = ""
         ver = ""
@@ -229,21 +241,23 @@ def _count_old_oem_drivers() -> list[tuple[str, str]]:
             val = line.split(":", 1)[1].strip()
             if val.lower().endswith(".inf") and val.lower().startswith("oem"):
                 inf = val
+            elif "original name" in low or "исходное имя" in low:
+                orig = val.lower()
             elif "provider" in low or "поставщик" in low:
                 prov = val
             elif "class name" in low or "имя класса" in low:
                 cls = val
             elif "driver version" in low or "версия драйвера" in low:
                 ver = val
-        if inf and prov:
-            by_provider_class.setdefault((prov, cls), []).append((ver, inf))
+        if inf and orig and prov:
+            by_package.setdefault((orig, prov, cls), []).append((_parse_driver_version(ver), ver, inf))
 
     candidates: list[tuple[str, str]] = []
-    for (prov, cls), items in by_provider_class.items():
+    for (orig, prov, cls), items in by_package.items():
         if len(items) > 1:
             items_sorted = sorted(items, key=lambda x: x[0], reverse=True)
-            for ver, inf in items_sorted[1:]:
-                candidates.append((inf, f"{prov} ({cls}, {ver})"))
+            for _, ver, inf in items_sorted[1:]:
+                candidates.append((inf, f"{orig} / {prov} ({cls}, {ver})"))
     return candidates
 
 
@@ -380,17 +394,31 @@ def run_win_clean_task(key: str) -> str:
             return "Битых записей не найдено."
         backup_dir = Path(__file__).resolve().parent / "backups"
         backup_dir.mkdir(exist_ok=True)
-        for idx, subkey in enumerate({s for s, _ in broken}):
-            _run_cmd(["reg", "export", f"HKCU\\{subkey}", str(backup_dir / f"reg_backup_{idx}.reg"), "/y"])
+        backed_up: set[str] = set()
+        failed_backups: list[str] = []
+        for idx, subkey in enumerate(sorted({s for s, _ in broken})):
+            reg_file = backup_dir / f"reg_backup_{idx}.reg"
+            code, out = _run_cmd(["reg", "export", f"HKCU\\{subkey}", str(reg_file), "/y"])
+            if code == 0 and reg_file.exists() and reg_file.stat().st_size > 0:
+                backed_up.add(subkey)
+            else:
+                failed_backups.append(f"{subkey}: {out[:100]}")
+        if not backed_up:
+            return f"Очистка отменена: не удалось создать резервную копию реестра ({'; '.join(failed_backups)})."
         removed = 0
+        skipped_no_backup = 0
         for subkey, name in broken:
+            if subkey not in backed_up:
+                skipped_no_backup += 1
+                continue
             try:
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_SET_VALUE) as k:
                     winreg.DeleteValue(k, name)
                     removed += 1
             except OSError:
                 pass
-        return f"Удалено записей: {removed} (бэкап в папке backups)."
+        skip_note = f", пропущено без бэкапа: {skipped_no_backup}" if skipped_no_backup else ""
+        return f"Удалено записей: {removed}{skip_note} (бэкап в папке backups)."
 
     if key == "wer_dumps":
         d_cnt, s_cnt = 0, 0

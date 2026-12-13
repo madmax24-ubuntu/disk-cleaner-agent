@@ -99,9 +99,14 @@ def send_to_recycle_bin(path: str) -> None:
 def _on_rm_error(func, path, exc_info):
     try:
         os.chmod(path, stat.S_IWRITE)
-        func(path)
     except OSError:
         pass
+    func(path)
+
+
+def is_root_recycle_bin(path: str) -> bool:
+    norm = os.path.normpath(path)
+    return len(norm) == 15 and norm[1:3] == ":\\" and norm[3:].lower() == "$recycle.bin"
 
 
 def _is_temp_dir(path: str) -> bool:
@@ -174,7 +179,7 @@ def delete_path(
     if not os.path.lexists(norm):
         return DeleteResult(path=norm, status="missing", error="Объект не найден на диске.")
 
-    if norm.lower().endswith("\\$recycle.bin") and len(norm) >= 14:
+    if is_root_recycle_bin(norm):
         drive_letter = norm[0].upper()
         res = subprocess.run(
             [
@@ -219,9 +224,13 @@ def delete_path(
             except OSError:
                 pass
             os.remove(norm)
+            if os.path.lexists(norm):
+                return DeleteResult(path=norm, status="error", error="Файл остался на диске после удаления.")
             return DeleteResult(path=norm, status="deleted", deleted_count=1)
         if os.path.isdir(norm):
             shutil.rmtree(norm, ignore_errors=False, onerror=_on_rm_error)
+            if os.path.lexists(norm):
+                return DeleteResult(path=norm, status="error", error="Каталог остался на диске после удаления.")
             return DeleteResult(path=norm, status="deleted", deleted_count=1)
     except OSError as exc:
         return DeleteResult(path=norm, status="error", error=str(exc))
