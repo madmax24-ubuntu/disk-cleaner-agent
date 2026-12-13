@@ -7,14 +7,16 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
+from agent import export_html
 from classifier import CAUTION, KEEP, SAFE, ClassifiedItem, classify_results
-from scanner import ScanResult, get_disk_usage, scan_drive
+from scanner import ScanItem, ScanResult, find_duplicates, get_disk_usage, scan_drive
 from win_tweaks import (
     PerfTweak,
     WinCleanTask,
     apply_perf_tweak,
+    create_restore_point,
     get_perf_tweaks,
     get_win_clean_tasks,
     is_admin,
@@ -157,7 +159,12 @@ class DiskCleanerApp(tk.Tk):
         style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
 
         self.all_items: list[ClassifiedItem] = []
+        self.last_scan: ScanResult | None = None
+        self.last_grouped: dict[str, list[ClassifiedItem]] | None = None
         self.iid_to_item: dict[str, ClassifiedItem] = {}
+
+        self.dup_groups: list[list[ScanItem]] = []
+        self.dup_iid_map: dict[str, tuple[int, ScanItem]] = {}
 
         self.win_tasks: list[WinCleanTask] = []
         self.win_vars: dict[str, tk.BooleanVar] = {}
@@ -172,14 +179,17 @@ class DiskCleanerApp(tk.Tk):
         self.notebook.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
         self.tab_disk = ttk.Frame(self.notebook, padding=8)
+        self.tab_dups = ttk.Frame(self.notebook, padding=8)
         self.tab_win = ttk.Frame(self.notebook, padding=8)
         self.tab_perf = ttk.Frame(self.notebook, padding=8)
 
         self.notebook.add(self.tab_disk, text="Анализ и очистка диска")
+        self.notebook.add(self.tab_dups, text="Поиск дубликатов")
         self.notebook.add(self.tab_win, text="Мусор Windows и драйверы")
         self.notebook.add(self.tab_perf, text="Оптимизация FPS и инпут-лага")
 
         self._build_disk_tab()
+        self._build_dups_tab()
         self._build_win_tab()
         self._build_perf_tab()
 
@@ -233,9 +243,15 @@ class DiskCleanerApp(tk.Tk):
         self.drive_combo.bind("<<ComboboxSelected>>", lambda e: self._refresh_disk_label())
 
         self.skip_win_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(top, text="Пропустить C:\\Windows (быстрее)", variable=self.skip_win_var).pack(
+        ttk.Checkbutton(top, text="Пропустить C:\\Windows", variable=self.skip_win_var).pack(
             side="left", padx=(0, 10)
         )
+
+        ttk.Label(top, text="Файлы от (МБ):").pack(side="left", padx=(0, 4))
+        self.min_mb_var = tk.StringVar(value="500")
+        ttk.Combobox(
+            top, textvariable=self.min_mb_var, values=["100", "250", "500", "1024"], width=5, state="readonly"
+        ).pack(side="left", padx=(0, 10))
 
         self.scan_btn = ttk.Button(top, text="Сканировать", command=self.start_scan)
         self.scan_btn.pack(side="left")
@@ -305,6 +321,7 @@ class DiskCleanerApp(tk.Tk):
         self.delete_btn = ttk.Button(btm, text="Удалить выбранное", command=self.delete_selected)
         self.delete_btn.pack(side="right")
         ttk.Button(btm, text="Открыть в Проводнике", command=self.open_in_explorer).pack(side="right", padx=(0, 6))
+        ttk.Button(btm, text="Сохранить HTML-отчёт", command=self.save_html_report).pack(side="right", padx=(0, 6))
 
     def _refresh_disk_label(self) -> None:
         drive = self.drive_var.get()
@@ -319,20 +336,25 @@ class DiskCleanerApp(tk.Tk):
         self.detail_hint.config(text="")
         drive = self.drive_var.get()
         skip_win = self.skip_win_var.get()
+        min_mb = int(self.min_mb_var.get())
 
         def worker() -> None:
             try:
-                res: ScanResult = scan_drive(drive=drive, min_file_mb=500, min_dir_mb=500, skip_windows=skip_win)
+                res: ScanResult = scan_drive(drive=drive, min_file_mb=min_mb, min_dir_mb=500, skip_windows=skip_win)
                 grouped = classify_results(res)
                 items = grouped[SAFE] + grouped[CAUTION] + grouped[KEEP]
-                self.after(0, lambda: self._on_scan_done(items))
+                self.after(0, lambda: self._on_scan_done(res, grouped, items))
             except Exception as exc:
                 self.after(0, lambda: self._on_bg_error("Ошибка сканирования", str(exc)))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_scan_done(self, items: list[ClassifiedItem]) -> None:
+    def _on_scan_done(
+        self, res: ScanResult, grouped: dict[str, list[ClassifiedItem]], items: list[ClassifiedItem]
+    ) -> None:
         self._set_busy(False)
+        self.last_scan = res
+        self.last_grouped = grouped
         self.all_items = items
         self._refresh_disk_label()
         self._populate_tree()
@@ -340,6 +362,19 @@ class DiskCleanerApp(tk.Tk):
         self.detail_title.config(
             text=f"Готово: найдено {len(items)} объектов. Выделяйте строки мышью (с Ctrl или Shift)."
         )
+
+    def save_html_report(self) -> None:
+        if not self.last_scan or not self.last_grouped:
+            messagebox.showinfo("Нет данных", "Сначала выполните сканирование диска.")
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".html",
+            filetypes=[("HTML files", "*.html")],
+            initialfile="report.html",
+        )
+        if path:
+            export_html(path, self.last_scan, self.last_grouped)
+            messagebox.showinfo("Сохранено", f"Отчёт сохранён:\n{path}")
 
     def _on_bg_error(self, title: str, err: str) -> None:
         self._set_busy(False)
@@ -446,6 +481,125 @@ class DiskCleanerApp(tk.Tk):
             messagebox.showwarning("Завершено с пропусками", "\n".join(errors[:10]))
         else:
             messagebox.showinfo("Готово", f"Успешно обработано объектов: {len(removed_paths)}")
+
+    def _build_dups_tab(self) -> None:
+        top = ttk.Frame(self.tab_dups)
+        top.pack(fill="x", pady=(0, 6))
+
+        ttk.Label(top, text="Папка:").pack(side="left", padx=(0, 4))
+        default_dir = os.environ.get("USERPROFILE", "C:\\")
+        self.dup_dir_var = tk.StringVar(value=default_dir)
+        ttk.Entry(top, textvariable=self.dup_dir_var, width=42).pack(side="left", padx=(0, 6))
+        ttk.Button(top, text="Обзор...", command=self._choose_dup_dir).pack(side="left", padx=(0, 10))
+
+        ttk.Label(top, text="От (МБ):").pack(side="left", padx=(0, 4))
+        self.dup_mb_var = tk.StringVar(value="10")
+        ttk.Combobox(top, textvariable=self.dup_mb_var, values=["5", "10", "50", "100"], width=5, state="readonly").pack(
+            side="left", padx=(0, 10)
+        )
+        ttk.Button(top, text="Найти дубликаты", command=self.start_dup_scan).pack(side="left")
+
+        wrap = ttk.Frame(self.tab_dups)
+        wrap.pack(fill="both", expand=True)
+
+        cols = ("group", "size", "path")
+        self.dup_tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="extended")
+        self.dup_tree.heading("group", text="Группа")
+        self.dup_tree.heading("size", text="Размер")
+        self.dup_tree.heading("path", text="Путь к файлу (Ctrl/Shift + клик)")
+        self.dup_tree.column("group", width=80, anchor="center", stretch=False)
+        self.dup_tree.column("size", width=95, anchor="e", stretch=False)
+        self.dup_tree.column("path", width=780, anchor="w", stretch=True)
+
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.dup_tree.yview)
+        self.dup_tree.configure(yscrollcommand=sb.set)
+        self.dup_tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        btm = ttk.Frame(self.tab_dups)
+        btm.pack(fill="x", pady=(6, 0))
+        self.dup_status = ttk.Label(btm, text="Выберите папку для поиска точных дубликатов (по SHA-256).")
+        self.dup_status.pack(side="left")
+        ttk.Button(btm, text="Удалить выделенные в Корзину", command=self.delete_selected_dups).pack(side="right")
+        ttk.Button(btm, text="Выделить лишние копии", command=self.select_extra_dups).pack(side="right", padx=(0, 6))
+
+    def _choose_dup_dir(self) -> None:
+        chosen = filedialog.askdirectory(initialdir=self.dup_dir_var.get())
+        if chosen:
+            self.dup_dir_var.set(os.path.normpath(chosen))
+
+    def start_dup_scan(self) -> None:
+        if self.is_busy:
+            return
+        folder = self.dup_dir_var.get()
+        if not os.path.isdir(folder):
+            messagebox.showwarning("Ошибка", "Укажите существующую папку.")
+            return
+        self._set_busy(True)
+        self.dup_status.config(text="Ищу дубликаты...")
+        min_mb = int(self.dup_mb_var.get())
+
+        def worker() -> None:
+            try:
+                groups = find_duplicates(folder, min_mb=min_mb)
+                self.after(0, lambda: self._on_dup_done(groups))
+            except Exception as exc:
+                self.after(0, lambda: self._on_bg_error("Ошибка поиска дубликатов", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_dup_done(self, groups: list[list[ScanItem]]) -> None:
+        self._set_busy(False)
+        self.dup_groups = groups
+        self.dup_tree.delete(*self.dup_tree.get_children())
+        self.dup_iid_map.clear()
+        wasted = 0
+        for idx, grp in enumerate(groups, start=1):
+            wasted += grp[0].size_bytes * (len(grp) - 1)
+            for item in grp:
+                iid = self.dup_tree.insert("", "end", values=(f"#{idx}", fmt_size(item.size_bytes), item.path))
+                self.dup_iid_map[iid] = (idx, item)
+        self.dup_status.config(text=f"Найдено групп: {len(groups)} (можно освободить {fmt_size(wasted)})")
+
+    def select_extra_dups(self) -> None:
+        seen_groups: set[int] = set()
+        to_select = []
+        for iid, (grp_idx, _) in self.dup_iid_map.items():
+            if grp_idx not in seen_groups:
+                seen_groups.add(grp_idx)
+            else:
+                to_select.append(iid)
+        self.dup_tree.selection_set(to_select)
+
+    def delete_selected_dups(self) -> None:
+        if self.is_busy:
+            return
+        sel = [self.dup_iid_map[iid][1] for iid in self.dup_tree.selection() if iid in self.dup_iid_map]
+        if not sel:
+            messagebox.showinfo("Ничего не выбрано", "Выделите файлы для удаления в Корзину.")
+            return
+        total = sum(x.size_bytes for x in sel)
+        if not messagebox.askyesno("Подтверждение", f"Отправить в Корзину {len(sel)} файлов ({fmt_size(total)})?"):
+            return
+        self._set_busy(True)
+
+        def worker() -> None:
+            removed = 0
+            for item in sel:
+                try:
+                    send_to_recycle_bin(item.path)
+                    removed += 1
+                except Exception:
+                    pass
+            self.after(0, lambda: self._on_dup_delete_done(removed))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_dup_delete_done(self, removed: int) -> None:
+        self._set_busy(False)
+        self._refresh_disk_label()
+        messagebox.showinfo("Готово", f"Отправлено в Корзину файлов: {removed}")
+        self.start_dup_scan()
 
     def _build_win_tab(self) -> None:
         top = ttk.Frame(self.tab_win)
@@ -566,10 +720,31 @@ class DiskCleanerApp(tk.Tk):
         btm.pack(fill="x")
         ttk.Button(btm, text="Снять все", command=lambda: self._set_all_vars(self.perf_vars, False)).pack(side="left")
         ttk.Button(btm, text="Выбрать неприменённые", command=self._select_unapplied_tweaks).pack(side="left", padx=(6, 0))
+        ttk.Button(btm, text="Создать точку восстановления", command=self.run_restore_point).pack(
+            side="left", padx=(6, 0)
+        )
         ttk.Button(btm, text="Применить выбранные", command=lambda: self.apply_selected_tweaks(True)).pack(side="right")
         ttk.Button(btm, text="Откатить выбранные", command=lambda: self.apply_selected_tweaks(False)).pack(
             side="right", padx=(0, 6)
         )
+
+    def run_restore_point(self) -> None:
+        if self.is_busy:
+            return
+        if not self.admin:
+            messagebox.showwarning("Нужны права администратора", "Для создания точки восстановления запустите программу от администратора.")
+            return
+        self._set_busy(True)
+
+        def worker() -> None:
+            msg = create_restore_point()
+            self.after(0, lambda: self._on_restore_done(msg))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_restore_done(self, msg: str) -> None:
+        self._set_busy(False)
+        messagebox.showinfo("Точка восстановления", msg)
 
     def _select_unapplied_tweaks(self) -> None:
         for t in self.perf_tweaks:

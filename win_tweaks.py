@@ -9,6 +9,21 @@ import winreg
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+def create_restore_point(description: str = "Disk Cleaner & Optimizer") -> str:
+    code, out = _run_cmd(
+        [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            f"Checkpoint-Computer -Description '{description}' -RestorePointType 'MODIFY_SETTINGS'",
+        ],
+        timeout=120,
+    )
+    if code == 0:
+        return "Точка восстановления создана."
+    return f"Не удалось создать точку восстановления (возможно, защита системы отключена или недавно уже создавалась): {out[:200]}"
+
+
 def is_admin() -> bool:
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())

@@ -1,4 +1,5 @@
 import ctypes
+import hashlib
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -240,3 +241,63 @@ def scan_drive(
     result.large_files = sorted(seen_files.values(), key=lambda x: x.size_bytes, reverse=True)
     result.dev_artifacts = sorted(dev_artifacts, key=lambda x: x.size_bytes, reverse=True)
     return result
+
+
+def _file_hash(path: str, partial: bool = False) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        if partial:
+            h.update(f.read(65536))
+        else:
+            while chunk := f.read(1024 * 1024):
+                h.update(chunk)
+    return h.hexdigest()
+
+
+def find_duplicates(root: str, min_mb: int = 10) -> list[list[ScanItem]]:
+    min_bytes = min_mb * 1024 * 1024
+    by_size: dict[int, list[str]] = {}
+    stack = [root]
+
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            sz = entry.stat(follow_symlinks=False).st_size
+                            if sz >= min_bytes:
+                                by_size.setdefault(sz, []).append(entry.path)
+                        elif entry.is_dir(follow_symlinks=False) and not is_reparse_point(entry):
+                            stack.append(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    groups: list[list[ScanItem]] = []
+    for sz, paths in by_size.items():
+        if len(paths) < 2:
+            continue
+        by_partial: dict[str, list[str]] = {}
+        for p in paths:
+            try:
+                by_partial.setdefault(_file_hash(p, partial=True), []).append(p)
+            except OSError:
+                continue
+        for p_paths in by_partial.values():
+            if len(p_paths) < 2:
+                continue
+            by_full: dict[str, list[str]] = {}
+            for p in p_paths:
+                try:
+                    by_full.setdefault(_file_hash(p, partial=False), []).append(p)
+                except OSError:
+                    continue
+            for full_paths in by_full.values():
+                if len(full_paths) > 1:
+                    groups.append([ScanItem(path=p, size_bytes=sz, kind="file") for p in sorted(full_paths)])
+
+    groups.sort(key=lambda g: g[0].size_bytes * (len(g) - 1), reverse=True)
+    return groups

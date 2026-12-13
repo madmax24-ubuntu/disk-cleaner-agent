@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
 *.log
+backups/
 report.html
 report.json
