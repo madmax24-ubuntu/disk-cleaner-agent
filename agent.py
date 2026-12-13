@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import traceback
 from pathlib import Path
 
 from classifier import CAUTION, KEEP, SAFE, ClassifiedItem, classify_results
@@ -12,7 +13,8 @@ from scanner import ScanResult, scan_drive
 
 if sys.platform == "win32":
     try:
-        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
 
@@ -76,7 +78,7 @@ def export_json(path: str, scan: ScanResult, grouped: dict[str, list[ClassifiedI
             for k, v in grouped.items()
         },
     }
-    Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8", errors="replace")
 
 
 def export_html(path: str, scan: ScanResult, grouped: dict[str, list[ClassifiedItem]]) -> None:
@@ -153,7 +155,7 @@ function filterRows(level, btn) {{
 </script>
 </body>
 </html>"""
-    Path(path).write_text(doc, encoding="utf-8")
+    Path(path).write_text(doc, encoding="utf-8", errors="replace")
 
 
 def clean_item(item: ClassifiedItem) -> None:
@@ -228,4 +230,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        traceback.print_exc()
+        sys.exit(1)

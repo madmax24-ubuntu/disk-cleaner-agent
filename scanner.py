@@ -43,38 +43,75 @@ def dir_size_and_scan(
     large_files: list[ScanItem],
     dev_artifacts: list[ScanItem] | None = None,
     collect_dev: bool = False,
+    dir_cache: dict[str, int] | None = None,
 ) -> int:
+    key = root.lower()
+    if dir_cache is not None and key in dir_cache:
+        return dir_cache[key]
+
     total = 0
-    stack = [root]
     dev_names = {"node_modules", ".venv", "venv", "__pycache__", "target"}
+    post_stack: list[tuple[str, int]] = []
+    stack: list[tuple[str, bool]] = [(root, False)]
 
     while stack:
-        current = stack.pop()
+        current, visited = stack.pop()
+        curr_key = current.lower()
+        if visited:
+            sub_total = post_stack.pop()[1]
+            if dir_cache is not None:
+                dir_cache[curr_key] = sub_total
+            if post_stack:
+                parent_path, parent_sum = post_stack[-1]
+                post_stack[-1] = (parent_path, parent_sum + sub_total)
+            else:
+                total = sub_total
+            continue
+
+        if dir_cache is not None and curr_key in dir_cache:
+            cached = dir_cache[curr_key]
+            if post_stack:
+                parent_path, parent_sum = post_stack[-1]
+                post_stack[-1] = (parent_path, parent_sum + cached)
+            else:
+                total = cached
+            continue
+
+        post_stack.append((current, 0))
+        stack.append((current, True))
+
+        local_files_sum = 0
         try:
             with os.scandir(current) as it:
                 for entry in it:
                     try:
                         if entry.is_file(follow_symlinks=False):
                             sz = entry.stat(follow_symlinks=False).st_size
-                            total += sz
+                            local_files_sum += sz
                             if sz >= min_file_bytes:
                                 large_files.append(
                                     ScanItem(path=entry.path, size_bytes=sz, kind="file")
                                 )
                         elif entry.is_dir(follow_symlinks=False) and not is_reparse_point(entry):
                             if collect_dev and dev_artifacts is not None and entry.name in dev_names:
-                                sub_sz = dir_size_and_scan(entry.path, min_file_bytes, large_files, None, False)
-                                total += sub_sz
+                                sub_sz = dir_size_and_scan(
+                                    entry.path, min_file_bytes, large_files, None, False, dir_cache
+                                )
+                                local_files_sum += sub_sz
                                 if sub_sz >= 200 * 1024 * 1024:
                                     dev_artifacts.append(
                                         ScanItem(path=entry.path, size_bytes=sub_sz, kind="dir", label=entry.name)
                                     )
                             else:
-                                stack.append(entry.path)
+                                stack.append((entry.path, False))
                     except OSError:
                         continue
         except OSError:
-            continue
+            pass
+
+        parent_path, parent_sum = post_stack[-1]
+        post_stack[-1] = (parent_path, parent_sum + local_files_sum)
+
     return total
 
 
@@ -117,6 +154,29 @@ def scan_drive(
     min_dir_bytes = min_dir_mb * 1024 * 1024
     large_files: list[ScanItem] = []
     dev_artifacts: list[ScanItem] = []
+    dir_cache: dict[str, int] = {}
+
+    try:
+        with os.scandir(drive) as it:
+            for entry in it:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        sz = entry.stat(follow_symlinks=False).st_size
+                        if sz >= min_file_bytes:
+                            large_files.append(ScanItem(path=entry.path, size_bytes=sz, kind="file"))
+                    elif entry.is_dir(follow_symlinks=False) and not is_reparse_point(entry):
+                        if skip_windows and entry.name.lower() == "windows":
+                            continue
+                        collect_dev = entry.name.lower() in {"users", "projects", "dev", "work"}
+                        sz = dir_size_and_scan(
+                            entry.path, min_file_bytes, large_files, dev_artifacts, collect_dev, dir_cache
+                        )
+                        if sz >= min_dir_bytes:
+                            result.root_dirs.append(ScanItem(path=entry.path, size_bytes=sz, kind="dir"))
+                except OSError:
+                    continue
+    except OSError:
+        pass
 
     user_profile = os.environ.get("USERPROFILE", "")
     local_appdata = os.environ.get("LOCALAPPDATA", "")
@@ -145,44 +205,26 @@ def scan_drive(
 
     for p, tag in known_paths:
         if p and os.path.exists(p):
-            sz = dir_size_and_scan(p, 10**15, [])
+            sz = dir_size_and_scan(p, 10**15, [], None, False, dir_cache)
             if sz >= 50 * 1024 * 1024:
                 result.known_targets.append(
                     ScanItem(path=p, size_bytes=sz, kind="dir", label=tag)
                 )
 
-    rb_size = get_recycle_bin_size()
+    rb_size = dir_cache.get("c:\\$recycle.bin")
+    if rb_size is None:
+        rb_size = get_recycle_bin_size()
     if rb_size >= 50 * 1024 * 1024:
         result.known_targets.append(
             ScanItem(path="C:\\$Recycle.Bin", size_bytes=rb_size, kind="dir", label="recycle_bin")
         )
-
-    try:
-        with os.scandir(drive) as it:
-            for entry in it:
-                try:
-                    if entry.is_file(follow_symlinks=False):
-                        sz = entry.stat(follow_symlinks=False).st_size
-                        if sz >= min_file_bytes:
-                            large_files.append(ScanItem(path=entry.path, size_bytes=sz, kind="file"))
-                    elif entry.is_dir(follow_symlinks=False) and not is_reparse_point(entry):
-                        if skip_windows and entry.name.lower() == "windows":
-                            continue
-                        collect_dev = entry.name.lower() in {"users", "projects", "dev", "work"}
-                        sz = dir_size_and_scan(entry.path, min_file_bytes, large_files, dev_artifacts, collect_dev)
-                        if sz >= min_dir_bytes:
-                            result.root_dirs.append(ScanItem(path=entry.path, size_bytes=sz, kind="dir"))
-                except OSError:
-                    continue
-    except OSError:
-        pass
 
     if user_profile and os.path.exists(user_profile):
         try:
             with os.scandir(user_profile) as it:
                 for entry in it:
                     if entry.is_dir(follow_symlinks=False) and not is_reparse_point(entry):
-                        sz = dir_size_and_scan(entry.path, 10**15, [])
+                        sz = dir_size_and_scan(entry.path, 10**15, [], None, False, dir_cache)
                         if sz >= min_dir_bytes:
                             result.user_dirs.append(ScanItem(path=entry.path, size_bytes=sz, kind="dir"))
         except OSError:
