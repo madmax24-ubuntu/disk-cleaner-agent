@@ -463,16 +463,24 @@ def get_perf_tweaks() -> list[PerfTweak]:
     )
 
     _, pwr_out = _run_cmd(["powercfg", "/getactivescheme"])
-    high_pwr = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" in pwr_out.lower() or "e9a42b02-d5df-448d-aa00-03f14749eb61" in pwr_out.lower()
+    pwr_low = pwr_out.lower()
+    high_pwr = (
+        "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" in pwr_low
+        or "e9a42b02-d5df-448d-aa00-03f14749eb61" in pwr_low
+        or "максимальная производительность" in pwr_low
+        or "высокая производительность" in pwr_low
+        or "ultimate performance" in pwr_low
+        or "high performance" in pwr_low
+    )
 
     _, bcd_out = _run_cmd(["bcdedit", "/enum", "{current}"])
     bcd_ok = "disabledynamictick" in bcd_out.lower() and "yes" in bcd_out.lower()
     tsc_ok = "tscsyncpolicy" in bcd_out.lower() and "enhanced" in bcd_out.lower()
 
-    _, usb_out = _run_cmd(["powercfg", "/query", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226"])
+    _, usb_out = _run_cmd(["powercfg", "/qh", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226"])
     usb_off = "0x00000000" in usb_out.lower()
 
-    _, park_out = _run_cmd(["powercfg", "/query", "SCHEME_CURRENT", "54533251-82be-4824-96c1-47b60b740d00", "0cc5b647-c1df-4637-891a-dec35c318583"])
+    _, park_out = _run_cmd(["powercfg", "/qh", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES"])
     park_off = "0x00000064" in park_out.lower()
 
     diag_start = _reg_read(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\DiagTrack", "Start", 2) == 4
@@ -732,7 +740,8 @@ def apply_perf_tweak(key: str, enable: bool) -> str:
 
     if key == "core_parking":
         val = "100" if enable else "5"
-        _run_cmd(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "54533251-82be-4824-96c1-47b60b740d00", "0cc5b647-c1df-4637-891a-dec35c318583", val])
+        _run_cmd(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", val])
+        _run_cmd(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", val])
         _run_cmd(["powercfg", "/setactive", "SCHEME_CURRENT"])
         return "Параметры парковки ядер обновлены."
 
