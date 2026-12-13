@@ -1,0 +1,35 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+      - name: Build EXE
+        run: |
+          pyinstaller --onefile --windowed --optimize=2 --name DiskCleanerOptimizer `
+            --exclude-module unittest --exclude-module pydoc --exclude-module doctest `
+            --exclude-module sqlite3 --exclude-module xmlrpc `
+            --exclude-module ftplib --exclude-module poplib --exclude-module imaplib `
+            --exclude-module smtplib --exclude-module multiprocessing --exclude-module asyncio `
+            --exclude-module ssl --exclude-module _ssl --exclude-module ensurepip `
+            --exclude-module venv --exclude-module idlelib --exclude-module turtle `
+            --exclude-module turtledemo `
+            gui.py
+      - name: Upload to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/DiskCleanerOptimizer.exe
