@@ -371,7 +371,9 @@ def run_win_clean_task(key: str) -> str:
         return "Логи CBS/DISM/Panther очищены."
 
     if key == "win_update":
+        _run_cmd(["net", "stop", "wuauserv"])
         _clear_dir_contents(r"C:\Windows\SoftwareDistribution\Download")
+        _run_cmd(["net", "start", "wuauserv"])
         return "Кэш обновлений Windows очищен."
 
     if key == "delivery_opt":
@@ -475,6 +477,27 @@ def get_perf_tweaks() -> list[PerfTweak]:
 
     diag_start = _reg_read(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\DiagTrack", "Start", 2) == 4
     nagle_off = _check_nagle_disabled()
+    win32_prio = _reg_read(
+        winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", 2
+    ) == 0x26
+    bg_uwp_off = (
+        _reg_read(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications",
+            "GlobalUserDisabled",
+            0,
+        )
+        == 1
+    )
+    pwr_throt_off = (
+        _reg_read(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling",
+            "PowerThrottlingOff",
+            0,
+        )
+        == 1
+    )
 
     return [
         PerfTweak(
@@ -584,6 +607,33 @@ def get_perf_tweaks() -> list[PerfTweak]:
             needs_admin=True,
             is_applied=diag_start,
             status_text="Отключена" if diag_start else "Работает",
+        ),
+        PerfTweak(
+            key="win32_prio",
+            title="Приоритет активного окна (Win32PrioritySeparation = 0x26)",
+            impact="Стабильнее фреймтайм и отклик",
+            description="Оптимизирует планировщик CPU (Short, Variable, High) в пользу активного окна игры.",
+            needs_admin=True,
+            is_applied=win32_prio,
+            status_text="Применено (0x26)" if win32_prio else "По умолчанию",
+        ),
+        PerfTweak(
+            key="pwr_throt_off",
+            title="Отключить Power Throttling для процессов",
+            impact="Без троттлинга фоновых потоков",
+            description="Отключает энергосберегающее замедление потоков (PowerThrottlingOff=1).",
+            needs_admin=True,
+            is_applied=pwr_throt_off,
+            status_text="Отключён" if pwr_throt_off else "По умолчанию (вкл)",
+        ),
+        PerfTweak(
+            key="bg_uwp_off",
+            title="Отключить фоновые UWP-приложения Store",
+            impact="Меньше фоновой активности",
+            description="Запрещает приложениям Microsoft Store просыпаться и грузить систему в фоне.",
+            needs_admin=False,
+            is_applied=bg_uwp_off,
+            status_text="Отключены" if bg_uwp_off else "Разрешены",
         ),
         PerfTweak(
             key="vbs_off",
@@ -698,6 +748,33 @@ def apply_perf_tweak(key: str, enable: bool) -> str:
             _run_cmd(["sc", "config", "DiagTrack", "start=", "auto"])
             _run_cmd(["sc", "start", "DiagTrack"])
         return "Служба DiagTrack обновлена."
+
+    if key == "win32_prio":
+        _reg_write_dword(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\PriorityControl",
+            "Win32PrioritySeparation",
+            0x26 if enable else 2,
+        )
+        return "Win32PrioritySeparation обновлён."
+
+    if key == "pwr_throt_off":
+        if enable:
+            _reg_write_dword(
+                winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff", 1
+            )
+        else:
+            _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff")
+        return "Power Throttling обновлён (потребуется перезагрузка)."
+
+    if key == "bg_uwp_off":
+        _reg_write_dword(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications",
+            "GlobalUserDisabled",
+            1 if enable else 0,
+        )
+        return "Фоновые UWP-приложения обновлены."
 
     if key == "vbs_off":
         val = 0 if enable else 1

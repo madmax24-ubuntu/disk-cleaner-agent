@@ -126,9 +126,9 @@ def get_disk_usage(drive: str) -> tuple[int, int, int]:
     return total.value, used, free.value
 
 
-def get_recycle_bin_size() -> int:
+def get_recycle_bin_size(drive: str = "C:\\") -> int:
     total = 0
-    rb = Path("C:\\$Recycle.Bin")
+    rb = Path(f"{drive}$Recycle.Bin")
     if rb.exists():
         total = dir_size_and_scan(str(rb), 10**15, [])
     return total
@@ -182,27 +182,32 @@ def scan_drive(
     user_profile = os.environ.get("USERPROFILE", "")
     local_appdata = os.environ.get("LOCALAPPDATA", "")
     roaming_appdata = os.environ.get("APPDATA", "")
+    sys_drive = os.environ.get("SystemDrive", "C:").lower()
+    is_sys_drive = drive[0:2].lower() == sys_drive
 
-    known_paths = [
-        (os.environ.get("TEMP", ""), "user_temp"),
-        ("C:\\Windows\\Temp", "win_temp"),
-        ("C:\\Windows\\SoftwareDistribution\\Download", "win_update"),
-        ("C:\\$GetCurrent", "win_upgrade"),
-        ("C:\\ProgramData\\Package Cache", "pkg_cache"),
-        (os.path.join(local_appdata, "npm-cache"), "npm_cache"),
-        (os.path.join(roaming_appdata, "npm-cache"), "npm_cache"),
-        (os.path.join(local_appdata, "pip", "cache"), "pip_cache"),
-        (os.path.join(local_appdata, "uv", "cache"), "uv_cache"),
-        (os.path.join(user_profile, ".cache"), "dot_cache"),
-        (os.path.join(user_profile, ".nuget", "packages"), "nuget_cache"),
-        (os.path.join(local_appdata, "NuGet", "v3-cache"), "nuget_cache"),
-        (os.path.join(local_appdata, "Docker"), "docker"),
-        (os.path.join(local_appdata, "wsl"), "wsl"),
-        (os.path.join(local_appdata, "CapCut"), "capcut"),
-        (os.path.join(local_appdata, "ms-playwright"), "playwright"),
-        (os.path.join(roaming_appdata, "Code"), "vscode_data"),
-        (os.path.join(user_profile, ".git"), "home_git"),
-    ]
+    known_paths: list[tuple[str, str]] = []
+    if is_sys_drive:
+        known_paths = [
+            (os.environ.get("TEMP", ""), "user_temp"),
+            ("C:\\Windows\\Temp", "win_temp"),
+            ("C:\\Windows\\SoftwareDistribution\\Download", "win_update"),
+            ("C:\\$GetCurrent", "win_upgrade"),
+            ("C:\\Windows.old", "win_old"),
+            ("C:\\ProgramData\\Package Cache", "pkg_cache"),
+            (os.path.join(local_appdata, "npm-cache"), "npm_cache"),
+            (os.path.join(roaming_appdata, "npm-cache"), "npm_cache"),
+            (os.path.join(local_appdata, "pip", "cache"), "pip_cache"),
+            (os.path.join(local_appdata, "uv", "cache"), "uv_cache"),
+            (os.path.join(user_profile, ".cache"), "dot_cache"),
+            (os.path.join(user_profile, ".nuget", "packages"), "nuget_cache"),
+            (os.path.join(local_appdata, "NuGet", "v3-cache"), "nuget_cache"),
+            (os.path.join(local_appdata, "Docker"), "docker"),
+            (os.path.join(local_appdata, "wsl"), "wsl"),
+            (os.path.join(local_appdata, "CapCut"), "capcut"),
+            (os.path.join(local_appdata, "ms-playwright"), "playwright"),
+            (os.path.join(roaming_appdata, "Code"), "vscode_data"),
+            (os.path.join(user_profile, ".git"), "home_git"),
+        ]
 
     for p, tag in known_paths:
         if p and os.path.exists(p):
@@ -212,15 +217,16 @@ def scan_drive(
                     ScanItem(path=p, size_bytes=sz, kind="dir", label=tag)
                 )
 
-    rb_size = dir_cache.get("c:\\$recycle.bin")
+    rb_key = f"{drive.lower()}$recycle.bin"
+    rb_size = dir_cache.get(rb_key)
     if rb_size is None:
-        rb_size = get_recycle_bin_size()
+        rb_size = get_recycle_bin_size(drive)
     if rb_size >= 50 * 1024 * 1024:
         result.known_targets.append(
-            ScanItem(path="C:\\$Recycle.Bin", size_bytes=rb_size, kind="dir", label="recycle_bin")
+            ScanItem(path=f"{drive}$Recycle.Bin", size_bytes=rb_size, kind="dir", label="recycle_bin")
         )
 
-    if user_profile and os.path.exists(user_profile):
+    if is_sys_drive and user_profile and os.path.exists(user_profile):
         try:
             with os.scandir(user_profile) as it:
                 for entry in it:

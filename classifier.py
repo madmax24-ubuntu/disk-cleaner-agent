@@ -48,6 +48,13 @@ KNOWN_TAG_RULES: dict[str, tuple[str, str, str, str, bool]] = {
         "Безопасно удалить, если Windows работает стабильно.",
         True,
     ),
+    "win_old": (
+        CAUTION,
+        "Старая копия Windows (Windows.old)",
+        "Резервная копия предыдущей версии Windows после обновления.",
+        "Можно удалить, если откат на старую версию Windows не нужен.",
+        False,
+    ),
     "recycle_bin": (
         SAFE,
         "Корзина",
