@@ -3,6 +3,7 @@ import html
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import traceback
@@ -10,7 +11,7 @@ import webbrowser
 from pathlib import Path
 
 from classifier import CAUTION, KEEP, SAFE, ClassifiedItem, classify_results
-from scanner import ScanResult, scan_drive
+from scanner import ScanResult, get_disk_usage, scan_drive
 
 if sys.platform == "win32":
     try:
@@ -159,6 +160,14 @@ function filterRows(level, btn) {{
     Path(path).write_text(doc, encoding="utf-8", errors="replace")
 
 
+def _on_rm_error(func, path, exc_info):
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except OSError:
+        pass
+
+
 def clean_item(item: ClassifiedItem) -> None:
     if item.path.lower() == "c:\\$recycle.bin":
         subprocess.run(
@@ -167,6 +176,10 @@ def clean_item(item: ClassifiedItem) -> None:
         )
         return
     if os.path.isfile(item.path):
+        try:
+            os.chmod(item.path, stat.S_IWRITE)
+        except OSError:
+            pass
         os.remove(item.path)
         return
     if os.path.isdir(item.path):
@@ -174,13 +187,24 @@ def clean_item(item: ClassifiedItem) -> None:
             for entry in os.scandir(item.path):
                 try:
                     if entry.is_dir(follow_symlinks=False):
-                        shutil.rmtree(entry.path, ignore_errors=True)
+                        shutil.rmtree(entry.path, onerror=_on_rm_error)
                     else:
+                        try:
+                            os.chmod(entry.path, stat.S_IWRITE)
+                        except OSError:
+                            pass
                         os.remove(entry.path)
                 except OSError:
                     pass
         else:
-            shutil.rmtree(item.path, ignore_errors=True)
+            shutil.rmtree(item.path, onerror=_on_rm_error)
+
+
+def _flush_stdin() -> None:
+    if sys.platform == "win32":
+        import msvcrt
+        while msvcrt.kbhit():
+            msvcrt.getch()
 
 
 def run_safe_cleanup(items: list[ClassifiedItem]) -> None:
@@ -190,6 +214,7 @@ def run_safe_cleanup(items: list[ClassifiedItem]) -> None:
         return
     print("\n--- Безопасная очистка (требуется подтверждение для каждого пункта) ---")
     for item in cleanable:
+        _flush_stdin()
         ans = input(f"Удалить {item.path} ({fmt_gb(item.size_bytes).strip()})? [y/N]: ").strip().lower()
         if ans == "y":
             try:
@@ -197,6 +222,89 @@ def run_safe_cleanup(items: list[ClassifiedItem]) -> None:
                 print("  Очищено.")
             except OSError as exc:
                 print(f"  Не удалось очистить: {exc}")
+
+
+def run_interactive_menu(scan: ScanResult, grouped: dict[str, list[ClassifiedItem]], html_path: str | None) -> None:
+    safe_items = grouped[SAFE]
+    caution_items = grouped[CAUTION]
+    indexed: list[ClassifiedItem] = []
+
+    print("\n================ МЕНЮ ОЧИСТКИ ================")
+    if safe_items:
+        print("🟢 Безопасно удалить (SAFE):")
+        for item in safe_items:
+            indexed.append(item)
+            print(f"  [{len(indexed):2d}] {fmt_gb(item.size_bytes)} | {item.category} — {item.path}")
+
+    if caution_items:
+        print("\n🟡 Проверить перед удалением (CAUTION, топ-15):")
+        for item in caution_items[:15]:
+            indexed.append(item)
+            print(f"  [{len(indexed):2d}] {fmt_gb(item.size_bytes)} | {item.category} — {item.path}")
+
+    while True:
+        print("\nДействия:")
+        print("  [A] Очистить всё из 🟢 SAFE")
+        print("  [номера через запятую, напр. 1,3,5] Удалить выбранные пункты")
+        if html_path:
+            print("  [H] Открыть HTML-отчёт в браузере")
+        print("  [0] Выход")
+        _flush_stdin()
+        choice = input("Ваш выбор: ").strip()
+
+        if choice in {"0", ""}:
+            break
+        if choice.lower() == "h" and html_path:
+            webbrowser.open(Path(html_path).resolve().as_uri())
+            continue
+        if choice.lower() == "a":
+            if not safe_items:
+                print("Список 🟢 SAFE пуст.")
+                continue
+            total_safe = sum(x.size_bytes for x in safe_items)
+            confirm = input(f"Подтвердите очистку всех пунктов SAFE ({fmt_gb(total_safe).strip()}) [y/N]: ").strip().lower()
+            if confirm == "y":
+                for item in safe_items:
+                    try:
+                        clean_item(item)
+                        print(f"  Очищено: {item.path}")
+                    except OSError as exc:
+                        print(f"  Пропущено ({exc}): {item.path}")
+                _, _, new_free = get_disk_usage(scan.drive)
+                print(f"\nСвободно на {scan.drive}: {fmt_gb(new_free).strip()} (было {fmt_gb(scan.free_bytes).strip()})")
+            continue
+
+        selected: list[ClassifiedItem] = []
+        valid = True
+        for part in choice.split(","):
+            part = part.strip()
+            if not part.isdigit():
+                valid = False
+                break
+            idx = int(part)
+            if idx < 1 or idx > len(indexed):
+                valid = False
+                break
+            selected.append(indexed[idx - 1])
+
+        if not valid or not selected:
+            print("Неверный ввод. Введите A, H, 0 или номера через запятую.")
+            continue
+
+        total_sel = sum(x.size_bytes for x in selected)
+        print("Выбрано:")
+        for item in selected:
+            print(f"  - {item.path} ({fmt_gb(item.size_bytes).strip()})")
+        confirm = input(f"Удалить выбранное ({fmt_gb(total_sel).strip()})? [y/N]: ").strip().lower()
+        if confirm == "y":
+            for item in selected:
+                try:
+                    clean_item(item)
+                    print(f"  Очищено: {item.path}")
+                except OSError as exc:
+                    print(f"  Ошибка ({exc}): {item.path}")
+            _, _, new_free = get_disk_usage(scan.drive)
+            print(f"\nСвободно на {scan.drive}: {fmt_gb(new_free).strip()} (было {fmt_gb(scan.free_bytes).strip()})")
 
 
 def main() -> None:
@@ -209,6 +317,7 @@ def main() -> None:
     parser.add_argument("--open-html", action="store_true", help="Открыть HTML-отчёт в браузере")
     parser.add_argument("--json", help="Сохранить отчёт в JSON")
     parser.add_argument("--clean-safe", action="store_true", help="Интерактивно очистить безопасные категории")
+    parser.add_argument("--interactive", action="store_true", help="Открыть интерактивное меню очистки после сканирования")
     parser.add_argument("--wait", action="store_true", help="Ждать нажатия Enter перед выходом")
     args = parser.parse_args()
 
@@ -232,11 +341,10 @@ def main() -> None:
         print(f"JSON-отчёт сохранён: {args.json}")
     if args.clean_safe:
         run_safe_cleanup(grouped[SAFE])
-    if args.wait:
-        if sys.platform == "win32":
-            import msvcrt
-            while msvcrt.kbhit():
-                msvcrt.getch()
+    if args.interactive:
+        run_interactive_menu(scan, grouped, args.html)
+    elif args.wait:
+        _flush_stdin()
         input("\nГотово! Нажмите Enter для выхода...")
 
 
