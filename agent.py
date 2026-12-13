@@ -161,6 +161,13 @@ function filterRows(level, btn) {{
     Path(path).write_text(doc, encoding="utf-8", errors="replace")
 
 
+def _flush_stdin() -> None:
+    if sys.platform == "win32":
+        import msvcrt
+        while msvcrt.kbhit():
+            msvcrt.getch()
+
+
 def _format_delete_result(res: DeleteResult) -> str:
     if res.status == "recycled":
         return "Отправлено в Корзину."

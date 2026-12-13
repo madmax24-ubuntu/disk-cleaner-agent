@@ -14,6 +14,7 @@ FOF_SILENT = 0x0004
 FOF_NOCONFIRMATION = 0x0010
 FOF_ALLOWUNDO = 0x0040
 FOF_NOERRORUI = 0x0400
+FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -110,6 +111,15 @@ def _is_temp_dir(path: str) -> bool:
     return norm in {user_temp, win_temp} or norm.endswith("\\appdata\\local\\temp")
 
 
+def is_reparse_point_path(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+        attrs = getattr(st, "st_file_attributes", 0)
+        return bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT) or os.path.islink(path)
+    except OSError:
+        return True
+
+
 def _clear_temp_contents(path: str, permanent: bool) -> DeleteResult:
     deleted = 0
     skipped = 0
@@ -121,6 +131,10 @@ def _clear_temp_contents(path: str, permanent: bool) -> DeleteResult:
 
     for entry in entries:
         try:
+            if is_reparse_point_path(entry.path):
+                skipped += 1
+                last_err = "reparse point / symlink пропущен"
+                continue
             if not permanent:
                 send_to_recycle_bin(entry.path)
                 deleted += 1
@@ -138,7 +152,12 @@ def _clear_temp_contents(path: str, permanent: bool) -> DeleteResult:
             skipped += 1
             last_err = str(exc)
 
-    status = "partial" if skipped > 0 and deleted > 0 else ("skipped" if skipped > 0 and deleted == 0 else "deleted")
+    if skipped > 0 and deleted > 0:
+        status = "partial"
+    elif skipped > 0 and deleted == 0:
+        status = "skipped"
+    else:
+        status = "deleted" if permanent else "recycled"
     return DeleteResult(path=path, status=status, deleted_count=deleted, skipped_count=skipped, error=last_err)
 
 
@@ -177,7 +196,7 @@ def delete_path(
     if is_protected_path(norm):
         return DeleteResult(path=norm, status="blocked", error="Защищённый системный каталог или корень диска.")
 
-    if Path(norm).is_symlink():
+    if is_reparse_point_path(norm):
         return DeleteResult(path=norm, status="blocked", error="Удаление символических ссылок/junction запрещено.")
 
     if _is_temp_dir(norm) and os.path.isdir(norm):

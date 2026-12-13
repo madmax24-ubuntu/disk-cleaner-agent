@@ -35,11 +35,11 @@ KNOWN_TAG_RULES: dict[str, tuple[str, str, str, str, bool]] = {
         True,
     ),
     "win_update": (
-        SAFE,
+        CAUTION,
         "Кэш Windows Update",
-        "Загруженные пакеты обновлений Windows.",
-        "Можно очистить через «Очистку диска» или вручную.",
-        True,
+        "Загруженные пакеты обновлений Windows (SoftwareDistribution\\Download).",
+        "Очищайте через вкладку «Мусор Windows и драйверы» (корректно управляет службой wuauserv).",
+        False,
     ),
     "win_upgrade": (
         SAFE,
@@ -330,14 +330,23 @@ def classify_dev_artifact(item: ScanItem) -> ClassifiedItem:
     )
 
 
+def _is_nested_under(path_low: str, parent_dirs: list[str]) -> bool:
+    for parent in parent_dirs:
+        if path_low == parent or path_low.startswith(parent + "\\"):
+            return True
+    return False
+
+
 def classify_results(scan: ScanResult) -> dict[str, list[ClassifiedItem]]:
     grouped: dict[str, list[ClassifiedItem]] = {SAFE: [], CAUTION: [], KEEP: []}
     seen_paths: set[str] = set()
+    classified_dirs: list[str] = []
 
     for item in scan.known_targets:
         rule = KNOWN_TAG_RULES.get(item.label)
         if rule:
             safety, cat, exp, hint, auto_clean = rule
+            norm_low = os.path.normpath(item.path).lower()
             grouped[safety].append(
                 ClassifiedItem(
                     path=item.path,
@@ -350,19 +359,24 @@ def classify_results(scan: ScanResult) -> dict[str, list[ClassifiedItem]]:
                     auto_cleanable=auto_clean,
                 )
             )
-            seen_paths.add(item.path.lower())
+            seen_paths.add(norm_low)
+            if item.kind == "dir":
+                classified_dirs.append(norm_low)
 
     for item in scan.dev_artifacts:
-        if item.path.lower() not in seen_paths:
+        norm_low = os.path.normpath(item.path).lower()
+        if norm_low not in seen_paths and not _is_nested_under(norm_low, classified_dirs):
             ci = classify_dev_artifact(item)
             grouped[ci.safety].append(ci)
-            seen_paths.add(item.path.lower())
+            seen_paths.add(norm_low)
+            classified_dirs.append(norm_low)
 
     for item in scan.large_files:
-        if item.path.lower() not in seen_paths:
+        norm_low = os.path.normpath(item.path).lower()
+        if norm_low not in seen_paths and not _is_nested_under(norm_low, classified_dirs):
             ci = classify_file(item)
             grouped[ci.safety].append(ci)
-            seen_paths.add(item.path.lower())
+            seen_paths.add(norm_low)
 
     for key in grouped:
         grouped[key].sort(key=lambda x: x.size_bytes, reverse=True)

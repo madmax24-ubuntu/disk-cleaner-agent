@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import agent
 import deleter
 import scanner
 import win_tweaks
@@ -59,6 +60,34 @@ class TestClassifier(unittest.TestCase):
         self.assertEqual(len(grouped[SAFE]), 1)
         self.assertEqual(len(grouped[CAUTION]), 1)
         self.assertEqual(grouped[CAUTION][0].category, "Пользовательский .cache")
+
+    def test_nested_files_excluded_and_win_update_caution(self) -> None:
+        scan = ScanResult(
+            drive="C:\\",
+            total_bytes=100,
+            used_bytes=50,
+            free_bytes=50,
+            known_targets=[
+                ScanItem(path=r"C:\Users\test\AppData\Local\Temp", size_bytes=8 * 1024**3, kind="dir", label="user_temp"),
+                ScanItem(path=r"C:\$Recycle.Bin", size_bytes=2 * 1024**3, kind="dir", label="recycle_bin"),
+                ScanItem(path=r"C:\Windows\SoftwareDistribution\Download", size_bytes=1024**3, kind="dir", label="win_update"),
+            ],
+            large_files=[
+                ScanItem(path=r"C:\Users\test\AppData\Local\Temp\bigfile.tmp", size_bytes=3 * 1024**3, kind="file"),
+                ScanItem(path=r"C:\$Recycle.Bin\S-1-5-21\deleted.gguf", size_bytes=1024**3, kind="file"),
+                ScanItem(path=r"C:\Users\test\Desktop\outside.iso", size_bytes=1024**3, kind="file"),
+            ],
+        )
+        grouped = classify_results(scan)
+        safe_paths = {x.path for x in grouped[SAFE]}
+        caution_paths = {x.path for x in grouped[CAUTION]}
+        self.assertEqual(safe_paths, {r"C:\Users\test\AppData\Local\Temp", r"C:\$Recycle.Bin"})
+        self.assertEqual(
+            caution_paths,
+            {r"C:\Windows\SoftwareDistribution\Download", r"C:\Users\test\Desktop\outside.iso"},
+        )
+        wu = [x for x in grouped[CAUTION] if "Download" in x.path][0]
+        self.assertFalse(wu.auto_cleanable)
 
 
 class TestDeleter(unittest.TestCase):
@@ -124,6 +153,25 @@ class TestDeleter(unittest.TestCase):
                 self.assertEqual(res.skipped_count, 1)
                 self.assertTrue(temp_dir.exists())
 
+    def test_temp_all_recycled_returns_recycled_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp) / "AppData" / "Local" / "Temp"
+            temp_dir.mkdir(parents=True)
+            (temp_dir / "a.tmp").write_bytes(b"1")
+            with patch("deleter.send_to_recycle_bin", side_effect=lambda p: os.remove(p)):
+                res = deleter.delete_path(str(temp_dir), SAFE, permanent=False)
+                self.assertEqual(res.status, "recycled")
+                self.assertEqual(res.deleted_count, 1)
+
+    def test_reparse_point_attribute_blocks_deletion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "junction_dir"
+            target.mkdir()
+            fake_stat = type("Stat", (), {"st_file_attributes": deleter.FILE_ATTRIBUTE_REPARSE_POINT})()
+            with patch("deleter.os.lstat", return_value=fake_stat):
+                res = deleter.delete_path(str(target), SAFE, permanent=False, allow_dir_delete=True)
+                self.assertEqual(res.status, "blocked")
+
 
 class TestScanner(unittest.TestCase):
     def test_dir_size_and_duplicates(self) -> None:
@@ -187,7 +235,7 @@ class TestWinTweaksAudit(unittest.TestCase):
                 "LOCALAPPDATA": str(Path(tmp) / "LocalAppData"),
             }
             with patch.dict(os.environ, env, clear=False):
-                with patch("win_tweaks._get_service_running", return_value=False) as mock_svc, patch(
+                with patch("win_tweaks._get_service_state", return_value="stopped") as mock_svc, patch(
                     "win_tweaks._run_cmd", return_value=(0, "")
                 ) as mock_cmd:
                     msg = win_tweaks.run_win_clean_task("win_update")
@@ -195,6 +243,19 @@ class TestWinTweaksAudit(unittest.TestCase):
                     mock_cmd.assert_not_called()
                     self.assertIn("удалено 1", msg)
                     self.assertFalse((dl_dir / "pkg.cab").exists())
+
+                with patch("win_tweaks._get_service_state", return_value="error"):
+                    err_msg = win_tweaks.run_win_clean_task("win_update")
+                    self.assertIn("прервана", err_msg)
+
+                with patch("win_tweaks._get_service_state", return_value="running"), patch(
+                    "win_tweaks._run_cmd", side_effect=[(0, ""), (1, "start failed")]
+                ):
+                    restart_msg = win_tweaks.run_win_clean_task("win_update")
+                    self.assertIn("не удалось запустить wuauserv", restart_msg)
+
+    def test_agent_flush_stdin_exists(self) -> None:
+        self.assertTrue(callable(agent._flush_stdin))
 
     def test_windows_old_uses_native_cleanmgr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

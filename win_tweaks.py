@@ -7,6 +7,7 @@ import subprocess
 import winreg
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
 
 def create_restore_point(description: str = "Disk Cleaner & Optimizer") -> str:
@@ -44,20 +45,31 @@ def _run_cmd(args: list[str], timeout: int = 120) -> tuple[int, str]:
     return res.returncode, (res.stdout + "\n" + res.stderr).strip()
 
 
+def _is_reparse_point_path(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+        attrs = getattr(st, "st_file_attributes", 0)
+        return bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT) or os.path.islink(path)
+    except OSError:
+        return True
+
+
 def _dir_size(path: str) -> int:
-    if not path or not os.path.exists(path):
+    if not path or not os.path.exists(path) or _is_reparse_point_path(path):
         return 0
     total = 0
     stack = [path]
     while stack:
         curr = stack.pop()
+        if _is_reparse_point_path(curr):
+            continue
         try:
             with os.scandir(curr) as it:
                 for e in it:
                     try:
                         if e.is_file(follow_symlinks=False):
                             total += e.stat(follow_symlinks=False).st_size
-                        elif e.is_dir(follow_symlinks=False):
+                        elif e.is_dir(follow_symlinks=False) and not _is_reparse_point_path(e.path):
                             stack.append(e.path)
                     except OSError:
                         pass
@@ -67,12 +79,15 @@ def _dir_size(path: str) -> int:
 
 
 def _clear_dir_contents(path: str) -> tuple[int, int]:
-    if not path or not os.path.isdir(path):
+    if not path or not os.path.isdir(path) or _is_reparse_point_path(path):
         return 0, 0
     deleted = 0
     skipped = 0
     for e in os.scandir(path):
         try:
+            if _is_reparse_point_path(e.path):
+                skipped += 1
+                continue
             if e.is_dir(follow_symlinks=False):
                 shutil.rmtree(e.path, ignore_errors=False)
                 deleted += 1
@@ -84,11 +99,14 @@ def _clear_dir_contents(path: str) -> tuple[int, int]:
     return deleted, skipped
 
 
-def _get_service_running(service_name: str) -> bool:
+def _get_service_state(service_name: str) -> str:
     code, out = _run_cmd(["sc", "query", service_name])
     if code != 0:
-        return False
-    return "running" in out.lower() or "выполняется" in out.lower()
+        return "error"
+    low = out.lower()
+    if "running" in low or "выполняется" in low:
+        return "running"
+    return "stopped"
 
 
 def _reg_read(root: int, subkey: str, name: str, default=None):
@@ -412,17 +430,22 @@ def run_win_clean_task(key: str) -> str:
         return f"Логи CBS/DISM/Panther: удалено {d_cnt}, пропущено занятых {s_cnt}."
 
     if key == "win_update":
-        was_running = _get_service_running("wuauserv")
-        if was_running:
+        svc_state = _get_service_state("wuauserv")
+        if svc_state == "error":
+            return "Не удалось определить состояние службы wuauserv (очистка прервана)."
+        if svc_state == "running":
             stop_code, stop_out = _run_cmd(["net", "stop", "wuauserv"])
             if stop_code != 0:
                 return f"Не удалось остановить wuauserv: {stop_out[:180]}"
+        restart_note = ""
         try:
             d_cnt, s_cnt = _clear_dir_contents(os.path.join(windir, "SoftwareDistribution", "Download"))
         finally:
-            if was_running:
-                _run_cmd(["net", "start", "wuauserv"])
-        return f"Кэш обновлений: удалено {d_cnt}, пропущено {s_cnt}."
+            if svc_state == "running":
+                start_code, start_out = _run_cmd(["net", "start", "wuauserv"])
+                if start_code != 0:
+                    restart_note = f" ВНИМАНИЕ: не удалось запустить wuauserv ({start_out[:120]})."
+        return f"Кэш обновлений: удалено {d_cnt}, пропущено {s_cnt}.{restart_note}"
 
     if key == "delivery_opt":
         d_cnt, s_cnt = _clear_dir_contents(os.path.join(windir, "SoftwareDistribution", "DeliveryOptimization"))
