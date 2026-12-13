@@ -575,10 +575,10 @@ class DiskCleanerApp(tk.Tk):
     def delete_selected_dups(self) -> None:
         if self.is_busy:
             return
-        raw_sel = [self.dup_iid_map[iid][1] for iid in self.dup_tree.selection() if iid in self.dup_iid_map]
-        sel = [x for x in raw_sel if x.path not in self.dup_keep_paths]
-        protected_count = len(raw_sel) - len(sel)
-        if not sel:
+        raw_sel = [self.dup_iid_map[iid] for iid in self.dup_tree.selection() if iid in self.dup_iid_map]
+        sel_pairs = [(grp_idx, item) for grp_idx, item in raw_sel if item.path not in self.dup_keep_paths]
+        protected_count = len(raw_sel) - len(sel_pairs)
+        if not sel_pairs:
             msg = (
                 "Все выделенные файлы отмечены как «ОСТАВИТЬ»."
                 if protected_count > 0
@@ -586,6 +586,23 @@ class DiskCleanerApp(tk.Tk):
             )
             messagebox.showinfo("Ничего не выбрано", msg)
             return
+
+        group_totals: dict[int, int] = {}
+        for grp_idx, _ in self.dup_iid_map.values():
+            group_totals[grp_idx] = group_totals.get(grp_idx, 0) + 1
+        selected_per_group: dict[int, int] = {}
+        for grp_idx, _ in sel_pairs:
+            selected_per_group[grp_idx] = selected_per_group.get(grp_idx, 0) + 1
+        full_groups = [f"#{g}" for g, cnt in selected_per_group.items() if cnt >= group_totals.get(g, 0)]
+        if full_groups:
+            messagebox.showwarning(
+                "Защита от потери всех копий",
+                f"В группах {', '.join(full_groups)} выделены все файлы без сохранения хотя бы одной копии.\n"
+                "Отметьте нужный оригинал кнопкой «Оставить выбранный» или снимите выделение с одной копии.",
+            )
+            return
+
+        sel = [item for _, item in sel_pairs]
         total = sum(x.size_bytes for x in sel)
         skip_note = f"\n• Пропущено (помечены ОСТАВИТЬ): {protected_count}" if protected_count > 0 else ""
         if not messagebox.askyesno("Подтверждение", f"Отправить в Корзину {len(sel)} файлов ({fmt_size(total)})?{skip_note}"):

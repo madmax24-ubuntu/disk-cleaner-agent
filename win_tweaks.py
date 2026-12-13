@@ -255,7 +255,7 @@ def _count_old_oem_drivers() -> list[tuple[str, str]]:
 
     candidates: list[tuple[str, str]] = []
     for (orig, prov, cls), items in by_package.items():
-        if len(items) > 1:
+        if len(items) > 1 and all(ver_tuple for ver_tuple, _, _ in items):
             items_sorted = sorted(items, key=lambda x: x[0], reverse=True)
             for _, ver, inf in items_sorted[1:]:
                 candidates.append((inf, f"{orig} / {prov} ({cls}, {ver})"))

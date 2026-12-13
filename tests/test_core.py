@@ -302,6 +302,23 @@ class TestWinTweaksAudit(unittest.TestCase):
             self.assertEqual(len(old), 1)
             self.assertEqual(old[0][0], "oem1.inf")
 
+    def test_driver_skips_group_when_version_unparsed(self) -> None:
+        sample = (
+            "Published Name: oem1.inf\n"
+            "Original Name: nv_disp.inf\n"
+            "Provider Name: NVIDIA\n"
+            "Class Name: Display\n"
+            "Driver Version: unknown\n\n"
+            "Published Name: oem2.inf\n"
+            "Original Name: nv_disp.inf\n"
+            "Provider Name: NVIDIA\n"
+            "Class Name: Display\n"
+            "Driver Version: 01/01/2025 10.0.2.0\n"
+        )
+        with patch("win_tweaks._run_cmd", return_value=(0, sample)):
+            old = win_tweaks._count_old_oem_drivers()
+            self.assertEqual(old, [])
+
     def test_windows_old_uses_native_cleanmgr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "Windows.old").mkdir()
