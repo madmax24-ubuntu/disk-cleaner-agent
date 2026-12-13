@@ -250,7 +250,10 @@ def run_interactive_menu(scan: ScanResult, grouped: dict[str, list[ClassifiedIte
             print("  [H] Открыть HTML-отчёт в браузере")
         print("  [0] Выход")
         _flush_stdin()
-        choice = input("Ваш выбор: ").strip()
+        try:
+            choice = input("Ваш выбор: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
 
         if choice in {"0", ""}:
             break
