@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import traceback
+import webbrowser
 from pathlib import Path
 
 from classifier import CAUTION, KEEP, SAFE, ClassifiedItem, classify_results
@@ -205,8 +206,10 @@ def main() -> None:
     parser.add_argument("--min-dir-mb", type=int, default=500, help="Минимальный размер папки в МБ (по умолчанию 500)")
     parser.add_argument("--skip-windows", action="store_true", help="Пропустить сканирование C:\\Windows для ускорения")
     parser.add_argument("--html", help="Сохранить интерактивный HTML-отчёт")
+    parser.add_argument("--open-html", action="store_true", help="Открыть HTML-отчёт в браузере")
     parser.add_argument("--json", help="Сохранить отчёт в JSON")
     parser.add_argument("--clean-safe", action="store_true", help="Интерактивно очистить безопасные категории")
+    parser.add_argument("--wait", action="store_true", help="Ждать нажатия Enter перед выходом")
     args = parser.parse_args()
 
     print(f"Сканирую {args.drive} (файлы >= {args.min_file_mb} МБ)...")
@@ -222,11 +225,19 @@ def main() -> None:
     if args.html:
         export_html(args.html, scan, grouped)
         print(f"\nHTML-отчёт сохранён: {args.html}")
+        if args.open_html:
+            webbrowser.open(Path(args.html).resolve().as_uri())
     if args.json:
         export_json(args.json, scan, grouped)
         print(f"JSON-отчёт сохранён: {args.json}")
     if args.clean_safe:
         run_safe_cleanup(grouped[SAFE])
+    if args.wait:
+        if sys.platform == "win32":
+            import msvcrt
+            while msvcrt.kbhit():
+                msvcrt.getch()
+        input("\nГотово! Нажмите Enter для выхода...")
 
 
 if __name__ == "__main__":
