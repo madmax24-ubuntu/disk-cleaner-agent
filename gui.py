@@ -124,13 +124,28 @@ def get_available_drives() -> list[str]:
     return drives or ["C:\\"]
 
 
+class ScrollableFrame(ttk.Frame):
+    def __init__(self, parent: tk.Widget) -> None:
+        super().__init__(parent)
+        bg = ttk.Style().lookup("TFrame", "background") or "SystemButtonFace"
+        self.canvas = tk.Canvas(self, borderwidth=0, highlightthickness=0, background=bg)
+        self.vsb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.inner = ttk.Frame(self.canvas)
+        self.inner_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.canvas.configure(yscrollcommand=self.vsb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.vsb.pack(side="right", fill="y")
+        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self.inner_id, width=e.width))
+
+
 class DiskCleanerApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.admin = is_admin()
         role = "Администратор" if self.admin else "Обычный пользователь"
         self.title(f"Disk Cleaner & Windows Optimizer ({role})")
-        self.geometry("1040x680")
+        self.geometry("1040x700")
         self.minsize(880, 560)
 
         style = ttk.Style(self)
@@ -142,17 +157,13 @@ class DiskCleanerApp(tk.Tk):
         style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
 
         self.all_items: list[ClassifiedItem] = []
-        self.checked_paths: set[str] = set()
         self.iid_to_item: dict[str, ClassifiedItem] = {}
-        self.current_filter: str = "ALL"
 
         self.win_tasks: list[WinCleanTask] = []
-        self.win_checked: set[str] = set()
-        self.win_iid_map: dict[str, WinCleanTask] = {}
+        self.win_vars: dict[str, tk.BooleanVar] = {}
 
         self.perf_tweaks: list[PerfTweak] = []
-        self.perf_checked: set[str] = set()
-        self.perf_iid_map: dict[str, PerfTweak] = {}
+        self.perf_vars: dict[str, tk.BooleanVar] = {}
 
         self.is_busy = False
 
@@ -180,7 +191,11 @@ class DiskCleanerApp(tk.Tk):
         hdr = ttk.Frame(self, padding=(8, 6))
         hdr.pack(fill="x")
 
-        status_txt = "Права: Администратор" if self.admin else "Права: Обычный пользователь (часть настроек требует прав администратора)"
+        status_txt = (
+            "Права: Администратор"
+            if self.admin
+            else "Права: Обычный пользователь (для системных настроек и драйверов нужны права администратора)"
+        )
         ttk.Label(hdr, text=status_txt, font=("Segoe UI", 9)).pack(side="left")
 
         if not self.admin:
@@ -248,19 +263,17 @@ class DiskCleanerApp(tk.Tk):
         tbl_wrap = ttk.Frame(self.tab_disk)
         tbl_wrap.pack(fill="both", expand=True)
 
-        cols = ("chk", "status", "size", "category", "path")
-        self.tree = ttk.Treeview(tbl_wrap, columns=cols, show="headings", selectmode="browse")
-        self.tree.heading("chk", text="Выбор")
+        cols = ("status", "size", "category", "path")
+        self.tree = ttk.Treeview(tbl_wrap, columns=cols, show="headings", selectmode="extended")
         self.tree.heading("status", text="Уровень")
         self.tree.heading("size", text="Размер")
         self.tree.heading("category", text="Категория")
-        self.tree.heading("path", text="Путь")
+        self.tree.heading("path", text="Путь (Ctrl/Shift + клик для множественного выбора)")
 
-        self.tree.column("chk", width=50, anchor="center", stretch=False)
         self.tree.column("status", width=110, anchor="w", stretch=False)
-        self.tree.column("size", width=85, anchor="e", stretch=False)
-        self.tree.column("category", width=180, anchor="w", stretch=False)
-        self.tree.column("path", width=540, anchor="w", stretch=True)
+        self.tree.column("size", width=90, anchor="e", stretch=False)
+        self.tree.column("category", width=190, anchor="w", stretch=False)
+        self.tree.column("path", width=590, anchor="w", stretch=True)
 
         self.tree.tag_configure(SAFE, foreground="#006400")
         self.tree.tag_configure(CAUTION, foreground="#9a5b00")
@@ -271,7 +284,6 @@ class DiskCleanerApp(tk.Tk):
         self.tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
-        self.tree.bind("<ButtonRelease-1>", self._on_tree_click)
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
 
         details = ttk.LabelFrame(self.tab_disk, text="Описание выбранного объекта", padding=6)
@@ -322,11 +334,12 @@ class DiskCleanerApp(tk.Tk):
     def _on_scan_done(self, items: list[ClassifiedItem]) -> None:
         self._set_busy(False)
         self.all_items = items
-        self.checked_paths.clear()
         self._refresh_disk_label()
         self._populate_tree()
         self._update_selected_label()
-        self.detail_title.config(text=f"Готово: найдено {len(items)} объектов. Кликните по строке для выбора.")
+        self.detail_title.config(
+            text=f"Готово: найдено {len(items)} объектов. Выделяйте строки мышью (с Ctrl или Shift)."
+        )
 
     def _on_bg_error(self, title: str, err: str) -> None:
         self._set_busy(False)
@@ -340,38 +353,24 @@ class DiskCleanerApp(tk.Tk):
         for item in self.all_items:
             if flt != "ALL" and item.safety != flt:
                 continue
-            chk = "☑" if item.path in self.checked_paths else "☐"
             iid = self.tree.insert(
                 "",
                 "end",
-                values=(chk, status_map[item.safety], fmt_size(item.size_bytes), item.category, item.path),
+                values=(status_map[item.safety], fmt_size(item.size_bytes), item.category, item.path),
                 tags=(item.safety,),
             )
             self.iid_to_item[iid] = item
-
-    def _on_tree_click(self, event: tk.Event) -> None:
-        if self.tree.identify("region", event.x, event.y) != "cell":
-            return
-        iid = self.tree.identify_row(event.y)
-        if not iid or iid not in self.iid_to_item:
-            return
-        item = self.iid_to_item[iid]
-        if item.path in self.checked_paths:
-            self.checked_paths.remove(item.path)
-            chk = "☐"
-        else:
-            self.checked_paths.add(item.path)
-            chk = "☑"
-        vals = list(self.tree.item(iid, "values"))
-        vals[0] = chk
-        self.tree.item(iid, values=vals)
         self._update_selected_label()
 
+    def _get_selected_items(self) -> list[ClassifiedItem]:
+        return [self.iid_to_item[iid] for iid in self.tree.selection() if iid in self.iid_to_item]
+
     def _on_tree_select(self, event: tk.Event) -> None:
+        self._update_selected_label()
         sel = self.tree.selection()
         if not sel:
             return
-        item = self.iid_to_item.get(sel[0])
+        item = self.iid_to_item.get(sel[-1])
         if not item:
             return
         mode = "удалится напрямую" if item.safety == SAFE else "отправится в Корзину"
@@ -379,19 +378,16 @@ class DiskCleanerApp(tk.Tk):
         self.detail_hint.config(text=f"Совет: {item.action_hint} | При удалении: {mode}.")
 
     def select_all_safe(self) -> None:
-        for item in self.all_items:
-            if item.safety == SAFE:
-                self.checked_paths.add(item.path)
-        self._populate_tree()
+        safe_iids = [iid for iid, item in self.iid_to_item.items() if item.safety == SAFE]
+        self.tree.selection_set(safe_iids)
         self._update_selected_label()
 
     def clear_selection(self) -> None:
-        self.checked_paths.clear()
-        self._populate_tree()
+        self.tree.selection_remove(self.tree.selection())
         self._update_selected_label()
 
     def _update_selected_label(self) -> None:
-        selected = [x for x in self.all_items if x.path in self.checked_paths]
+        selected = self._get_selected_items()
         total = sum(x.size_bytes for x in selected)
         self.selected_label.config(
             text=f"Выбрано: {len(selected)} ({fmt_size(total)})  |  SAFE удаляются напрямую, остальные — в Корзину"
@@ -408,9 +404,9 @@ class DiskCleanerApp(tk.Tk):
     def delete_selected(self) -> None:
         if self.is_busy:
             return
-        selected = [x for x in self.all_items if x.path in self.checked_paths]
+        selected = self._get_selected_items()
         if not selected:
-            messagebox.showinfo("Ничего не выбрано", "Отметьте файлы или папки для удаления.")
+            messagebox.showinfo("Ничего не выбрано", "Выделите файлы или папки в таблице (можно с Ctrl/Shift).")
             return
 
         direct = [x for x in selected if x.safety == SAFE]
@@ -444,9 +440,7 @@ class DiskCleanerApp(tk.Tk):
     def _on_delete_done(self, removed_paths: set[str], errors: list[str]) -> None:
         self._set_busy(False)
         self.all_items = [x for x in self.all_items if x.path not in removed_paths]
-        self.checked_paths -= removed_paths
         self._populate_tree()
-        self._update_selected_label()
         self._refresh_disk_label()
         if errors:
             messagebox.showwarning("Завершено с пропусками", "\n".join(errors[:10]))
@@ -459,84 +453,72 @@ class DiskCleanerApp(tk.Tk):
         ttk.Label(top, text="Системный мусор Windows, битые записи реестра и неиспользуемые драйверы").pack(side="left")
         ttk.Button(top, text="Обновить анализ", command=self.refresh_win_tasks).pack(side="right")
 
-        wrap = ttk.Frame(self.tab_win)
-        wrap.pack(fill="both", expand=True)
-
-        cols = ("chk", "title", "status", "admin")
-        self.win_tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse")
-        self.win_tree.heading("chk", text="Выбор")
-        self.win_tree.heading("title", text="Задача очистки")
-        self.win_tree.heading("status", text="Состояние")
-        self.win_tree.heading("admin", text="Права")
-
-        self.win_tree.column("chk", width=50, anchor="center", stretch=False)
-        self.win_tree.column("title", width=420, anchor="w", stretch=True)
-        self.win_tree.column("status", width=260, anchor="w", stretch=False)
-        self.win_tree.column("admin", width=110, anchor="center", stretch=False)
-
-        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.win_tree.yview)
-        self.win_tree.configure(yscrollcommand=sb.set)
-        self.win_tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-
-        self.win_tree.bind("<ButtonRelease-1>", self._on_win_click)
-        self.win_tree.bind("<<TreeviewSelect>>", self._on_win_select)
+        self.win_scroll = ScrollableFrame(self.tab_win)
+        self.win_scroll.pack(fill="both", expand=True)
 
         details = ttk.LabelFrame(self.tab_win, text="Описание", padding=6)
         details.pack(fill="x", pady=6)
-        self.win_desc = ttk.Label(details, text="Выберите строку для просмотра описания.")
+        self.win_desc = ttk.Label(details, text="Наведите или выберите задачу для просмотра подробностей.")
         self.win_desc.pack(anchor="w")
 
         btm = ttk.Frame(self.tab_win)
         btm.pack(fill="x")
+        ttk.Button(btm, text="Снять все", command=lambda: self._set_all_vars(self.win_vars, False)).pack(side="left")
+        ttk.Button(btm, text="Выбрать безопасные", command=self._select_non_admin_win).pack(side="left", padx=(6, 0))
         ttk.Button(btm, text="Очистить выбранное", command=self.run_selected_win_tasks).pack(side="right")
+
+    def _set_all_vars(self, var_map: dict[str, tk.BooleanVar], val: bool) -> None:
+        for v in var_map.values():
+            v.set(val)
+
+    def _select_non_admin_win(self) -> None:
+        for t in self.win_tasks:
+            if t.key in self.win_vars:
+                self.win_vars[t.key].set(not t.needs_admin or self.admin)
 
     def refresh_win_tasks(self) -> None:
         def worker() -> None:
             tasks = get_win_clean_tasks()
-            self.after(0, lambda: self._populate_win_tree(tasks))
+            self.after(0, lambda: self._populate_win_list(tasks))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _populate_win_tree(self, tasks: list[WinCleanTask]) -> None:
+    def _populate_win_list(self, tasks: list[WinCleanTask]) -> None:
         self.win_tasks = tasks
-        self.win_tree.delete(*self.win_tree.get_children())
-        self.win_iid_map.clear()
+        self.win_vars.clear()
+        for w in self.win_scroll.inner.winfo_children():
+            w.destroy()
+
+        hdr = ttk.Frame(self.win_scroll.inner, padding=(4, 2))
+        hdr.pack(fill="x")
+        ttk.Label(hdr, text="Задача очистки", font=("Segoe UI", 9, "bold")).pack(side="left")
+        ttk.Label(hdr, text="Права", width=10, anchor="center", font=("Segoe UI", 9, "bold")).pack(side="right")
+        ttk.Label(hdr, text="Состояние", width=26, anchor="e", font=("Segoe UI", 9, "bold")).pack(side="right", padx=(0, 8))
+        ttk.Separator(self.win_scroll.inner, orient="horizontal").pack(fill="x", pady=2)
+
         for t in tasks:
-            chk = "☑" if t.key in self.win_checked else "☐"
+            var = tk.BooleanVar(value=False)
+            self.win_vars[t.key] = var
+            row = ttk.Frame(self.win_scroll.inner, padding=(4, 3))
+            row.pack(fill="x")
+
+            chk = ttk.Checkbutton(
+                row,
+                text=t.title,
+                variable=var,
+                command=lambda desc=t.description: self.win_desc.config(text=desc),
+            )
+            chk.pack(side="left", fill="x", expand=True)
+            chk.bind("<Enter>", lambda e, desc=t.description: self.win_desc.config(text=desc))
+
             adm = "Админ" if t.needs_admin else "Обычные"
-            iid = self.win_tree.insert("", "end", values=(chk, t.title, t.status_text, adm))
-            self.win_iid_map[iid] = t
-
-    def _on_win_click(self, event: tk.Event) -> None:
-        if self.win_tree.identify("region", event.x, event.y) != "cell":
-            return
-        iid = self.win_tree.identify_row(event.y)
-        if not iid or iid not in self.win_iid_map:
-            return
-        t = self.win_iid_map[iid]
-        if t.key in self.win_checked:
-            self.win_checked.remove(t.key)
-            chk = "☐"
-        else:
-            self.win_checked.add(t.key)
-            chk = "☑"
-        vals = list(self.win_tree.item(iid, "values"))
-        vals[0] = chk
-        self.win_tree.item(iid, values=vals)
-
-    def _on_win_select(self, event: tk.Event) -> None:
-        sel = self.win_tree.selection()
-        if not sel:
-            return
-        t = self.win_iid_map.get(sel[0])
-        if t:
-            self.win_desc.config(text=t.description)
+            ttk.Label(row, text=adm, width=10, anchor="center", foreground="#666666").pack(side="right")
+            ttk.Label(row, text=t.status_text, width=26, anchor="e").pack(side="right", padx=(0, 8))
 
     def run_selected_win_tasks(self) -> None:
         if self.is_busy:
             return
-        selected = [t for t in self.win_tasks if t.key in self.win_checked]
+        selected = [t for t in self.win_tasks if self.win_vars.get(t.key) and self.win_vars[t.key].get()]
         if not selected:
             messagebox.showinfo("Ничего не выбрано", "Отметьте задачи для очистки.")
             return
@@ -562,7 +544,6 @@ class DiskCleanerApp(tk.Tk):
 
     def _on_win_done(self, logs: list[str]) -> None:
         self._set_busy(False)
-        self.win_checked.clear()
         self.refresh_win_tasks()
         self._refresh_disk_label()
         messagebox.showinfo("Результат очистки", "\n".join(logs))
@@ -573,93 +554,74 @@ class DiskCleanerApp(tk.Tk):
         ttk.Label(top, text="Реальные настройки Windows для снижения инпут-лага, фризов и повышения FPS").pack(side="left")
         ttk.Button(top, text="Обновить статусы", command=self.refresh_perf_tweaks).pack(side="right")
 
-        wrap = ttk.Frame(self.tab_perf)
-        wrap.pack(fill="both", expand=True)
-
-        cols = ("chk", "title", "impact", "status", "admin")
-        self.perf_tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse")
-        self.perf_tree.heading("chk", text="Выбор")
-        self.perf_tree.heading("title", text="Настройка")
-        self.perf_tree.heading("impact", text="Эффект")
-        self.perf_tree.heading("status", text="Текущее состояние")
-        self.perf_tree.heading("admin", text="Права")
-
-        self.perf_tree.column("chk", width=50, anchor="center", stretch=False)
-        self.perf_tree.column("title", width=360, anchor="w", stretch=True)
-        self.perf_tree.column("impact", width=190, anchor="w", stretch=False)
-        self.perf_tree.column("status", width=190, anchor="w", stretch=False)
-        self.perf_tree.column("admin", width=90, anchor="center", stretch=False)
-
-        self.perf_tree.tag_configure("applied", foreground="#006400")
-        self.perf_tree.tag_configure("default", foreground="#333333")
-
-        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.perf_tree.yview)
-        self.perf_tree.configure(yscrollcommand=sb.set)
-        self.perf_tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-
-        self.perf_tree.bind("<ButtonRelease-1>", self._on_perf_click)
-        self.perf_tree.bind("<<TreeviewSelect>>", self._on_perf_select)
+        self.perf_scroll = ScrollableFrame(self.tab_perf)
+        self.perf_scroll.pack(fill="both", expand=True)
 
         details = ttk.LabelFrame(self.tab_perf, text="Описание настройки", padding=6)
         details.pack(fill="x", pady=6)
-        self.perf_desc = ttk.Label(details, text="Выберите настройку для просмотра подробностей.")
+        self.perf_desc = ttk.Label(details, text="Наведите или выберите настройку для просмотра подробностей.")
         self.perf_desc.pack(anchor="w")
 
         btm = ttk.Frame(self.tab_perf)
         btm.pack(fill="x")
+        ttk.Button(btm, text="Снять все", command=lambda: self._set_all_vars(self.perf_vars, False)).pack(side="left")
+        ttk.Button(btm, text="Выбрать неприменённые", command=self._select_unapplied_tweaks).pack(side="left", padx=(6, 0))
         ttk.Button(btm, text="Применить выбранные", command=lambda: self.apply_selected_tweaks(True)).pack(side="right")
         ttk.Button(btm, text="Откатить выбранные", command=lambda: self.apply_selected_tweaks(False)).pack(
             side="right", padx=(0, 6)
         )
 
+    def _select_unapplied_tweaks(self) -> None:
+        for t in self.perf_tweaks:
+            if t.key in self.perf_vars:
+                self.perf_vars[t.key].set(not t.is_applied)
+
     def refresh_perf_tweaks(self) -> None:
         def worker() -> None:
             tweaks = get_perf_tweaks()
-            self.after(0, lambda: self._populate_perf_tree(tweaks))
+            self.after(0, lambda: self._populate_perf_list(tweaks))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _populate_perf_tree(self, tweaks: list[PerfTweak]) -> None:
+    def _populate_perf_list(self, tweaks: list[PerfTweak]) -> None:
         self.perf_tweaks = tweaks
-        self.perf_tree.delete(*self.perf_tree.get_children())
-        self.perf_iid_map.clear()
+        self.perf_vars.clear()
+        for w in self.perf_scroll.inner.winfo_children():
+            w.destroy()
+
+        hdr = ttk.Frame(self.perf_scroll.inner, padding=(4, 2))
+        hdr.pack(fill="x")
+        ttk.Label(hdr, text="Настройка", font=("Segoe UI", 9, "bold")).pack(side="left")
+        ttk.Label(hdr, text="Права", width=9, anchor="center", font=("Segoe UI", 9, "bold")).pack(side="right")
+        ttk.Label(hdr, text="Текущее состояние", width=26, anchor="e", font=("Segoe UI", 9, "bold")).pack(side="right", padx=(0, 8))
+        ttk.Label(hdr, text="Эффект", width=26, anchor="w", font=("Segoe UI", 9, "bold")).pack(side="right", padx=(0, 8))
+        ttk.Separator(self.perf_scroll.inner, orient="horizontal").pack(fill="x", pady=2)
+
         for t in tweaks:
-            chk = "☑" if t.key in self.perf_checked else "☐"
+            var = tk.BooleanVar(value=False)
+            self.perf_vars[t.key] = var
+            row = ttk.Frame(self.perf_scroll.inner, padding=(4, 3))
+            row.pack(fill="x")
+
+            chk = ttk.Checkbutton(
+                row,
+                text=t.title,
+                variable=var,
+                command=lambda desc=t.description: self.perf_desc.config(text=desc),
+            )
+            chk.pack(side="left", fill="x", expand=True)
+            chk.bind("<Enter>", lambda e, desc=t.description: self.perf_desc.config(text=desc))
+
             adm = "Админ" if t.needs_admin else "Обычные"
-            tag = "applied" if t.is_applied else "default"
-            iid = self.perf_tree.insert("", "end", values=(chk, t.title, t.impact, t.status_text, adm), tags=(tag,))
-            self.perf_iid_map[iid] = t
-
-    def _on_perf_click(self, event: tk.Event) -> None:
-        if self.perf_tree.identify("region", event.x, event.y) != "cell":
-            return
-        iid = self.perf_tree.identify_row(event.y)
-        if not iid or iid not in self.perf_iid_map:
-            return
-        t = self.perf_iid_map[iid]
-        if t.key in self.perf_checked:
-            self.perf_checked.remove(t.key)
-            chk = "☐"
-        else:
-            self.perf_checked.add(t.key)
-            chk = "☑"
-        vals = list(self.perf_tree.item(iid, "values"))
-        vals[0] = chk
-        self.perf_tree.item(iid, values=vals)
-
-    def _on_perf_select(self, event: tk.Event) -> None:
-        sel = self.perf_tree.selection()
-        if not sel:
-            return
-        t = self.perf_iid_map.get(sel[0])
-        if t:
-            self.perf_desc.config(text=t.description)
+            st_color = "#006400" if t.is_applied else "#555555"
+            ttk.Label(row, text=adm, width=9, anchor="center", foreground="#666666").pack(side="right")
+            ttk.Label(row, text=t.status_text, width=26, anchor="e", foreground=st_color).pack(side="right", padx=(0, 8))
+            ttk.Label(row, text=t.impact, width=26, anchor="w").pack(side="right", padx=(0, 8))
 
     def apply_selected_tweaks(self, enable: bool) -> None:
         if self.is_busy:
             return
-        selected = [t for t in self.perf_tweaks if t.key in self.perf_checked]
+        selected = [t for t in self.perf_tweaks if self.perf_vars.get(t.key) and self.perf_vars[t.key].get()]
         if not selected:
             messagebox.showinfo("Ничего не выбрано", "Отметьте настройки в списке.")
             return
@@ -683,7 +645,6 @@ class DiskCleanerApp(tk.Tk):
 
     def _on_perf_done(self, logs: list[str]) -> None:
         self._set_busy(False)
-        self.perf_checked.clear()
         self.refresh_perf_tweaks()
         messagebox.showinfo("Готово", "\n".join(logs))
 

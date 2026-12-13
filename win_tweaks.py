@@ -91,6 +91,48 @@ def _reg_delete_val(root: int, subkey: str, name: str) -> None:
         pass
 
 
+def _check_nagle_disabled() -> bool:
+    base = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base, 0, winreg.KEY_READ) as k:
+            idx = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(k, idx)
+                    idx += 1
+                    full = f"{base}\\{sub}"
+                    if _reg_read(winreg.HKEY_LOCAL_MACHINE, full, "TCPNoDelay", 0) == 1:
+                        return True
+                except OSError:
+                    break
+    except OSError:
+        pass
+    return False
+
+
+def _set_nagle(enable: bool) -> None:
+    base = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces"
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base, 0, winreg.KEY_READ) as k:
+        idx = 0
+        while True:
+            try:
+                sub = winreg.EnumKey(k, idx)
+                idx += 1
+                full = f"{base}\\{sub}"
+                ip = _reg_read(winreg.HKEY_LOCAL_MACHINE, full, "DhcpIPAddress") or _reg_read(
+                    winreg.HKEY_LOCAL_MACHINE, full, "IPAddress"
+                )
+                if ip:
+                    if enable:
+                        _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, full, "TcpAckFrequency", 1)
+                        _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, full, "TCPNoDelay", 1)
+                    else:
+                        _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, full, "TcpAckFrequency")
+                        _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, full, "TCPNoDelay")
+            except OSError:
+                break
+
+
 @dataclass
 class WinCleanTask:
     key: str
@@ -170,9 +212,29 @@ def get_win_clean_tasks() -> list[WinCleanTask]:
     ]
     wer_sz = sum(_dir_size(d) for d in wer_dirs) / (1024**2)
 
+    wu_sz = _dir_size(r"C:\Windows\SoftwareDistribution\Download") / (1024**2)
     do_sz = _dir_size(r"C:\Windows\SoftwareDistribution\DeliveryOptimization") / (1024**2)
+    logs_sz = (
+        _dir_size(r"C:\Windows\Logs\CBS")
+        + _dir_size(r"C:\Windows\Logs\DISM")
+        + _dir_size(r"C:\Windows\Panther")
+    ) / (1024**2)
+    explorer_dir = os.path.join(local, "Microsoft", "Windows", "Explorer")
+    thumb_sz = 0.0
+    if os.path.isdir(explorer_dir):
+        for e in os.scandir(explorer_dir):
+            if e.is_file(follow_symlinks=False) and e.name.lower().startswith(("thumbcache_", "iconcache_")):
+                try:
+                    thumb_sz += e.stat(follow_symlinks=False).st_size / (1024**2)
+                except OSError:
+                    pass
+    prefetch_sz = _dir_size(r"C:\Windows\Prefetch") / (1024**2)
     broken_reg = _scan_broken_registry_paths()
     old_drivers = _count_old_oem_drivers()
+
+    _, rsv_out = _run_cmd(["dism", "/Online", "/Get-ReservedStorageState"])
+    rsv_enabled = "enabled" in rsv_out.lower() or "включено" in rsv_out.lower()
+    rsv_status = "Включено (~7 ГБ)" if rsv_enabled else "Отключено / нет прав"
 
     return [
         WinCleanTask(
@@ -180,35 +242,70 @@ def get_win_clean_tasks() -> list[WinCleanTask]:
             title="Мусор реестра (битые пути программ)",
             description="Записи MuiCache и AppCompatFlags в HKCU, ведущие на удалённые .exe. Перед очисткой делается бэкап .reg.",
             needs_admin=False,
-            status_text=f"Найдено битых записей: {len(broken_reg)}",
+            status_text=f"Битых записей: {len(broken_reg)}",
         ),
         WinCleanTask(
             key="wer_dumps",
             title="Отчёты об ошибках (WER) и дампы сбоев",
-            description="Накопленные дампы памяти и отчёты Windows Error Reporting.",
+            description="Накопленные дампы памяти (Minidump, CrashDumps) и отчёты Windows Error Reporting.",
             needs_admin=False,
-            status_text=f"Размер: {wer_sz:.1f} МБ",
+            status_text=f"{wer_sz:.1f} МБ",
+        ),
+        WinCleanTask(
+            key="thumb_cache",
+            title="Кэш эскизов и иконок Проводника",
+            description="Файлы thumbcache_*.db и iconcache_*.db. Помогает при битых иконках и раздутом кэше.",
+            needs_admin=False,
+            status_text=f"{thumb_sz:.1f} МБ",
+        ),
+        WinCleanTask(
+            key="win_logs",
+            title="Старые журналы обновлений и установки Windows (CBS / DISM / Panther)",
+            description="Логи обновлений и установки Windows, которые часто разрастаются на несколько гигабайт.",
+            needs_admin=True,
+            status_text=f"{logs_sz:.1f} МБ",
+        ),
+        WinCleanTask(
+            key="win_update",
+            title="Кэш загруженных обновлений Windows (SoftwareDistribution\\Download)",
+            description="Временные файлы уже установленных обновлений Windows.",
+            needs_admin=True,
+            status_text=f"{wu_sz:.1f} МБ",
         ),
         WinCleanTask(
             key="delivery_opt",
             title="Кэш Delivery Optimization Windows",
             description="Кэш P2P-раздачи обновлений Windows.",
             needs_admin=True,
-            status_text=f"Размер: {do_sz:.1f} МБ",
+            status_text=f"{do_sz:.1f} МБ",
+        ),
+        WinCleanTask(
+            key="prefetch",
+            title="Старый кэш Prefetch",
+            description="Файлы предзагрузки программ (C:\\Windows\\Prefetch). Windows пересоздаст актуальные.",
+            needs_admin=True,
+            status_text=f"{prefetch_sz:.1f} МБ",
         ),
         WinCleanTask(
             key="old_drivers",
             title="Старые неиспользуемые драйверы (DriverStore)",
-            description="Удаляет дублирующиеся старые версии oem*.inf через `pnputil /delete-driver` (без /force — активные не трогает).",
+            description="Удаляет дублирующиеся старые версии oem*.inf через pnputil /delete-driver (активные не трогает).",
             needs_admin=True,
-            status_text=f"Старых дублей: {len(old_drivers)}",
+            status_text=f"Дублей: {len(old_drivers)}",
         ),
         WinCleanTask(
             key="winsxs",
             title="Очистка хранилища компонентов Windows (DISM)",
-            description="Запускает `dism /Online /Cleanup-Image /StartComponentCleanup` для удаления устаревших версий системных файлов.",
+            description="Запускает dism /Online /Cleanup-Image /StartComponentCleanup для удаления устаревших системных файлов.",
             needs_admin=True,
-            status_text="Выполняется по запросу (1-3 мин)",
+            status_text="По запросу (1-3 мин)",
+        ),
+        WinCleanTask(
+            key="reserved_storage",
+            title="Отключить зарезервированное хранилище Windows (~7 ГБ)",
+            description="Отключает резерв диска под будущие обновления Windows (DISM /Set-ReservedStorageState /State:Disabled).",
+            needs_admin=True,
+            status_text=rsv_status,
         ),
     ]
 
@@ -242,9 +339,33 @@ def run_win_clean_task(key: str) -> str:
             _clear_dir_contents(d)
         return "Отчёты WER и дампы очищены."
 
+    if key == "thumb_cache":
+        explorer_dir = os.path.join(local, "Microsoft", "Windows", "Explorer")
+        if os.path.isdir(explorer_dir):
+            for e in os.scandir(explorer_dir):
+                if e.is_file(follow_symlinks=False) and e.name.lower().startswith(("thumbcache_", "iconcache_")):
+                    try:
+                        os.remove(e.path)
+                    except OSError:
+                        pass
+        return "Кэш эскизов очищен (занятые Проводником файлы пропущены)."
+
+    if key == "win_logs":
+        for d in [r"C:\Windows\Logs\CBS", r"C:\Windows\Logs\DISM", r"C:\Windows\Panther"]:
+            _clear_dir_contents(d)
+        return "Логи CBS/DISM/Panther очищены."
+
+    if key == "win_update":
+        _clear_dir_contents(r"C:\Windows\SoftwareDistribution\Download")
+        return "Кэш обновлений Windows очищен."
+
     if key == "delivery_opt":
         _clear_dir_contents(r"C:\Windows\SoftwareDistribution\DeliveryOptimization")
         return "Кэш Delivery Optimization очищен."
+
+    if key == "prefetch":
+        _clear_dir_contents(r"C:\Windows\Prefetch")
+        return "Кэш Prefetch очищен."
 
     if key == "old_drivers":
         drivers = _count_old_oem_drivers()
@@ -260,6 +381,10 @@ def run_win_clean_task(key: str) -> str:
     if key == "winsxs":
         code, out = _run_cmd(["dism", "/Online", "/Cleanup-Image", "/StartComponentCleanup"], timeout=300)
         return "Очистка WinSxS завершена." if code == 0 else f"DISM код {code}: {out[:200]}"
+
+    if key == "reserved_storage":
+        code, out = _run_cmd(["dism", "/Online", "/Set-ReservedStorageState", "/State:Disabled"])
+        return "Зарезервированное хранилище отключено." if code == 0 else f"DISM код {code}: {out[:200]}"
 
     return "Неизвестная задача."
 
@@ -325,6 +450,16 @@ def get_perf_tweaks() -> list[PerfTweak]:
 
     _, bcd_out = _run_cmd(["bcdedit", "/enum", "{current}"])
     bcd_ok = "disabledynamictick" in bcd_out.lower() and "yes" in bcd_out.lower()
+    tsc_ok = "tscsyncpolicy" in bcd_out.lower() and "enhanced" in bcd_out.lower()
+
+    _, usb_out = _run_cmd(["powercfg", "/query", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226"])
+    usb_off = "0x00000000" in usb_out.lower()
+
+    _, park_out = _run_cmd(["powercfg", "/query", "SCHEME_CURRENT", "54533251-82be-4824-96c1-47b60b740d00", "0cc5b647-c1df-4637-891a-dec35c318583"])
+    park_off = "0x00000064" in park_out.lower()
+
+    diag_start = _reg_read(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\DiagTrack", "Start", 2) == 4
+    nagle_off = _check_nagle_disabled()
 
     return [
         PerfTweak(
@@ -392,12 +527,48 @@ def get_perf_tweaks() -> list[PerfTweak]:
         ),
         PerfTweak(
             key="bcd_timer",
-            title="Отключить Dynamic Tick таймера (bcdedit)",
+            title="Отключить Dynamic Tick и HPET + Enhanced TSC Sync",
             impact="Ниже разброс задержки (DPC)",
-            description="Фиксирует таймер ядра (`disabledynamictick yes`), снижая микрофризы и джиттер ввода.",
+            description="Отключает Dynamic Tick и useplatformclock, включает tscsyncpolicy Enhanced — снижает микрофризы и джиттер ввода.",
             needs_admin=True,
-            is_applied=bcd_ok,
-            status_text="Применено" if bcd_ok else "По умолчанию / нет прав",
+            is_applied=bcd_ok and tsc_ok,
+            status_text="Применено" if (bcd_ok and tsc_ok) else "По умолчанию / нет прав",
+        ),
+        PerfTweak(
+            key="usb_suspend",
+            title="Отключить USB Selective Suspend",
+            impact="Стабильный отклик мыши/клавиатуры",
+            description="Запрещает Windows переводить USB-порты в энергосбережение — убирает микролаги периферии.",
+            needs_admin=True,
+            is_applied=usb_off,
+            status_text="Отключено (макс. стабильность)" if usb_off else "По умолчанию (вкл)",
+        ),
+        PerfTweak(
+            key="core_parking",
+            title="Отключить парковку ядер CPU (Core Parking = 100%)",
+            impact="Убирает резкие просадки FPS",
+            description="Держит 100% ядер процессора активными без задержек на пробуждение при скачках нагрузки.",
+            needs_admin=True,
+            is_applied=park_off,
+            status_text="Отключена (100% ядер)" if park_off else "По умолчанию",
+        ),
+        PerfTweak(
+            key="nagle_off",
+            title="Отключить алгоритм Нейгла (TCPNoDelay / TcpAckFrequency)",
+            impact="Ниже сетевой инпут-лаг",
+            description="Отправляет игровые TCP-пакеты мгновенно без буферизации и ожидания подтверждений.",
+            needs_admin=True,
+            is_applied=nagle_off,
+            status_text="Отключён (мгновенный TCP)" if nagle_off else "По умолчанию",
+        ),
+        PerfTweak(
+            key="diagtrack_off",
+            title="Отключить службу телеметрии Windows (DiagTrack)",
+            impact="Меньше фоновых фризов диска/CPU",
+            description="Останавливает и отключает службу сбора телеметрии, создающую фоновую нагрузку.",
+            needs_admin=True,
+            is_applied=diag_start,
+            status_text="Отключена" if diag_start else "Работает",
         ),
         PerfTweak(
             key="vbs_off",
@@ -480,10 +651,38 @@ def apply_perf_tweak(key: str, enable: bool) -> str:
     if key == "bcd_timer":
         if enable:
             _run_cmd(["bcdedit", "/set", "disabledynamictick", "yes"])
+            _run_cmd(["bcdedit", "/set", "tscsyncpolicy", "Enhanced"])
             _run_cmd(["bcdedit", "/deletevalue", "useplatformclock"])
         else:
             _run_cmd(["bcdedit", "/deletevalue", "disabledynamictick"])
+            _run_cmd(["bcdedit", "/deletevalue", "tscsyncpolicy"])
         return "Параметры BCD обновлены (потребуется перезагрузка)."
+
+    if key == "usb_suspend":
+        val = "0" if enable else "1"
+        _run_cmd(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", val])
+        _run_cmd(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", val])
+        _run_cmd(["powercfg", "/setactive", "SCHEME_CURRENT"])
+        return "USB Selective Suspend обновлён."
+
+    if key == "core_parking":
+        val = "100" if enable else "5"
+        _run_cmd(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "54533251-82be-4824-96c1-47b60b740d00", "0cc5b647-c1df-4637-891a-dec35c318583", val])
+        _run_cmd(["powercfg", "/setactive", "SCHEME_CURRENT"])
+        return "Параметры парковки ядер обновлены."
+
+    if key == "nagle_off":
+        _set_nagle(enable)
+        return "Параметры TCPNoDelay обновлены."
+
+    if key == "diagtrack_off":
+        if enable:
+            _run_cmd(["sc", "stop", "DiagTrack"])
+            _run_cmd(["sc", "config", "DiagTrack", "start=", "disabled"])
+        else:
+            _run_cmd(["sc", "config", "DiagTrack", "start=", "auto"])
+            _run_cmd(["sc", "start", "DiagTrack"])
+        return "Служба DiagTrack обновлена."
 
     if key == "vbs_off":
         val = 0 if enable else 1
