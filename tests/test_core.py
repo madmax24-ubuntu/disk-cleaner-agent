@@ -319,6 +319,24 @@ class TestWinTweaksAudit(unittest.TestCase):
             old = win_tweaks._count_old_oem_drivers()
             self.assertEqual(old, [])
 
+    def test_security_tweaks_list_and_mocked_apply(self) -> None:
+        sec = win_tweaks.get_security_tweaks()
+        self.assertEqual([t.key for t in sec], ["defender_off", "firewall_off", "uac_off"])
+
+        with patch("win_tweaks._run_cmd", return_value=(0, "")) as mock_cmd:
+            msg_off = win_tweaks.apply_security_tweak("firewall_off", True)
+            mock_cmd.assert_called_with(["netsh", "advfirewall", "set", "allprofiles", "state", "off"])
+            self.assertIn("отключён", msg_off)
+
+            msg_on = win_tweaks.apply_security_tweak("firewall_off", False)
+            mock_cmd.assert_called_with(["netsh", "advfirewall", "set", "allprofiles", "state", "on"])
+            self.assertIn("включён", msg_on)
+
+        with patch("win_tweaks._reg_write_dword") as mock_reg:
+            msg_uac = win_tweaks.apply_security_tweak("uac_off", True)
+            self.assertEqual(mock_reg.call_count, 3)
+            self.assertIn("отключён", msg_uac)
+
     def test_windows_old_uses_native_cleanmgr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "Windows.old").mkdir()

@@ -255,6 +255,7 @@ def _count_old_oem_drivers() -> list[tuple[str, str]]:
 
     candidates: list[tuple[str, str]] = []
     for (orig, prov, cls), items in by_package.items():
+        if len(items) > 1:
         if len(items) > 1 and all(ver_tuple for ver_tuple, _, _ in items):
             items_sorted = sorted(items, key=lambda x: x[0], reverse=True)
             for _, ver, inf in items_sorted[1:]:
@@ -904,5 +905,135 @@ def apply_perf_tweak(key: str, enable: bool) -> str:
             val,
         )
         return "Параметры VBS/HVCI обновлены (потребуется перезагрузка)."
+
+    return "Неизвестная настройка."
+
+
+def _is_tamper_protection_on() -> bool:
+    tp = _reg_read(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows Defender\Features", "TamperProtection", 5)
+    return tp in {1, 5}
+
+
+def _is_firewall_disabled() -> bool:
+    code, out = _run_cmd(["netsh", "advfirewall", "show", "allprofiles", "state"])
+    if code != 0:
+        return False
+    low = out.lower()
+    has_off = ("off" in low) or ("откл" in low)
+    has_on = ("on" in low) or ("вкл" in low)
+    return has_off and not has_on
+
+
+def get_security_tweaks() -> list[PerfTweak]:
+    pol = r"SOFTWARE\Policies\Microsoft\Windows Defender"
+    rtp = pol + r"\Real-Time Protection"
+    def_off = (
+        _reg_read(winreg.HKEY_LOCAL_MACHINE, pol, "DisableAntiSpyware", 0) == 1
+        and _reg_read(winreg.HKEY_LOCAL_MACHINE, rtp, "DisableRealtimeMonitoring", 0) == 1
+    )
+    tp_on = _is_tamper_protection_on()
+    if def_off:
+        def_status = "Отключён (политики)"
+    elif tp_on:
+        def_status = "Включён (Tamper Protection активна)"
+    else:
+        def_status = "Включён"
+
+    fw_off = _is_firewall_disabled()
+    uac_sys = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+    uac_off = _reg_read(winreg.HKEY_LOCAL_MACHINE, uac_sys, "EnableLUA", 1) == 0
+
+    return [
+        PerfTweak(
+            key="defender_off",
+            title="Отключить Windows Defender (политики + Real-Time)",
+            impact="Убирает фоновое сканирование",
+            description=(
+                "Записывает политики DisableAntiSpyware и Real-Time Protection, сохраняющиеся после обновлений. "
+                "Если включена «Защита от подделки» (Tamper Protection), сначала отключите её в Безопасности Windows."
+            ),
+            needs_admin=True,
+            is_applied=def_off,
+            status_text=def_status,
+        ),
+        PerfTweak(
+            key="firewall_off",
+            title="Отключить Брандмауэр Windows (все профили)",
+            impact="Нет фильтрации локального трафика",
+            description="Выключает Windows Defender Firewall для Domain/Private/Public через netsh advfirewall.",
+            needs_admin=True,
+            is_applied=fw_off,
+            status_text="Отключён" if fw_off else "Включён",
+        ),
+        PerfTweak(
+            key="uac_off",
+            title="Отключить UAC (Контроль учётных записей)",
+            impact="Запуск без запросов подтверждения",
+            description="Отключает запросы UAC (EnableLUA=0, ConsentPromptBehaviorAdmin=0). Требуется перезагрузка.",
+            needs_admin=True,
+            is_applied=uac_off,
+            status_text="Отключён" if uac_off else "Включён",
+        ),
+    ]
+
+
+def apply_security_tweak(key: str, enable: bool) -> str:
+    if key == "defender_off":
+        pol = r"SOFTWARE\Policies\Microsoft\Windows Defender"
+        rtp = pol + r"\Real-Time Protection"
+        spynet = pol + r"\Spynet"
+        mpeng = pol + r"\MpEngine"
+        if enable:
+            tp_note = ""
+            if _is_tamper_protection_on():
+                tp_note = (
+                    " ВНИМАНИЕ: включена Tamper Protection — отключите её вручную в "
+                    "«Безопасность Windows -> Защита от вирусов -> Управление настройками», иначе Windows вернёт защиту."
+                )
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, pol, "DisableAntiSpyware", 1)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, pol, "DisableAntiVirus", 1)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, rtp, "DisableRealtimeMonitoring", 1)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, rtp, "DisableBehaviorMonitoring", 1)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, rtp, "DisableOnAccessProtection", 1)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, rtp, "DisableScanOnRealtimeEnable", 1)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, spynet, "SpynetReporting", 0)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, spynet, "SubmitSamplesConsent", 2)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, mpeng, "MpEnablePus", 0)
+            _run_cmd(["powershell", "-NoProfile", "-Command", "Set-MpPreference -DisableRealtimeMonitoring $true"])
+            return f"Политики отключения Defender применены (потребуется перезагрузка).{tp_note}"
+
+        for sub, name in [
+            (pol, "DisableAntiSpyware"),
+            (pol, "DisableAntiVirus"),
+            (rtp, "DisableRealtimeMonitoring"),
+            (rtp, "DisableBehaviorMonitoring"),
+            (rtp, "DisableOnAccessProtection"),
+            (rtp, "DisableScanOnRealtimeEnable"),
+            (spynet, "SpynetReporting"),
+            (spynet, "SubmitSamplesConsent"),
+            (mpeng, "MpEnablePus"),
+        ]:
+            _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, sub, name)
+        _run_cmd(["powershell", "-NoProfile", "-Command", "Set-MpPreference -DisableRealtimeMonitoring $false"])
+        return "Политики отключения Defender сняты (потребуется перезагрузка)."
+
+    if key == "firewall_off":
+        state = "off" if enable else "on"
+        code, out = _run_cmd(["netsh", "advfirewall", "set", "allprofiles", "state", state])
+        if code != 0:
+            return f"Ошибка netsh ({code}): {out[:160]}"
+        return f"Брандмауэр Windows {'отключён' if enable else 'включён'}."
+
+    if key == "uac_off":
+        uac_sys = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+        if enable:
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "EnableLUA", 0)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "ConsentPromptBehaviorAdmin", 0)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "PromptOnSecureDesktop", 0)
+            return "UAC отключён (потребуется перезагрузка)."
+        _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "EnableLUA", 1)
+        _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "ConsentPromptBehaviorAdmin", 5)
+        _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "PromptOnSecureDesktop", 1)
+        return "UAC включён обратно (потребуется перезагрузка)."
 
     return "Неизвестная настройка."

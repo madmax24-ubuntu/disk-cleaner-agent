@@ -15,8 +15,10 @@ from win_tweaks import (
     PerfTweak,
     WinCleanTask,
     apply_perf_tweak,
+    apply_security_tweak,
     create_restore_point,
     get_perf_tweaks,
+    get_security_tweaks,
     get_win_clean_tasks,
     is_admin,
     run_win_clean_task,
@@ -88,6 +90,9 @@ class DiskCleanerApp(tk.Tk):
         self.perf_tweaks: list[PerfTweak] = []
         self.perf_vars: dict[str, tk.BooleanVar] = {}
 
+        self.sec_tweaks: list[PerfTweak] = []
+        self.sec_vars: dict[str, tk.BooleanVar] = {}
+
         self.is_busy = False
 
         self._build_header()
@@ -98,20 +103,24 @@ class DiskCleanerApp(tk.Tk):
         self.tab_dups = ttk.Frame(self.notebook, padding=8)
         self.tab_win = ttk.Frame(self.notebook, padding=8)
         self.tab_perf = ttk.Frame(self.notebook, padding=8)
+        self.tab_sec = ttk.Frame(self.notebook, padding=8)
 
         self.notebook.add(self.tab_disk, text="Анализ и очистка диска")
         self.notebook.add(self.tab_dups, text="Поиск дубликатов")
         self.notebook.add(self.tab_win, text="Мусор Windows и драйверы")
         self.notebook.add(self.tab_perf, text="Оптимизация FPS и инпут-лага")
+        self.notebook.add(self.tab_sec, text="Безопасность и система")
 
         self._build_disk_tab()
         self._build_dups_tab()
         self._build_win_tab()
         self._build_perf_tab()
+        self._build_sec_tab()
 
         self._refresh_disk_label()
         self.after(200, self.refresh_win_tasks)
         self.after(300, self.refresh_perf_tweaks)
+        self.after(400, self.refresh_sec_tweaks)
 
     def _build_header(self) -> None:
         hdr = ttk.Frame(self, padding=(8, 6))
@@ -850,6 +859,108 @@ class DiskCleanerApp(tk.Tk):
     def _on_perf_done(self, logs: list[str]) -> None:
         self._set_busy(False)
         self.refresh_perf_tweaks()
+        messagebox.showinfo("Готово", "\n".join(logs))
+
+    def _build_sec_tab(self) -> None:
+        top = ttk.Frame(self.tab_sec)
+        top.pack(fill="x", pady=(0, 6))
+        ttk.Label(
+            top,
+            text="Управление системной защитой Windows (Defender, Брандмауэр, UAC) — только по явному выбору",
+        ).pack(side="left")
+        ttk.Button(top, text="Обновить статусы", command=self.refresh_sec_tweaks).pack(side="right")
+
+        self.sec_scroll = ScrollableFrame(self.tab_sec)
+        self.sec_scroll.pack(fill="both", expand=True)
+
+        details = ttk.LabelFrame(self.tab_sec, text="Описание", padding=6)
+        details.pack(fill="x", pady=6)
+        self.sec_desc = ttk.Label(details, text="Выберите или наведите на пункт для просмотра подробностей.")
+        self.sec_desc.pack(anchor="w")
+
+        btm = ttk.Frame(self.tab_sec)
+        btm.pack(fill="x")
+        ttk.Button(btm, text="Снять все", command=lambda: self._set_all_vars(self.sec_vars, False)).pack(side="left")
+        ttk.Button(btm, text="Отключить выбранное", command=lambda: self.apply_selected_sec(True)).pack(side="right")
+        ttk.Button(btm, text="Включить обратно", command=lambda: self.apply_selected_sec(False)).pack(
+            side="right", padx=(0, 6)
+        )
+
+    def refresh_sec_tweaks(self) -> None:
+        def worker() -> None:
+            tweaks = get_security_tweaks()
+            self.after(0, lambda: self._populate_sec_list(tweaks))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _populate_sec_list(self, tweaks: list[PerfTweak]) -> None:
+        self.sec_tweaks = tweaks
+        self.sec_vars.clear()
+        for w in self.sec_scroll.inner.winfo_children():
+            w.destroy()
+
+        hdr = ttk.Frame(self.sec_scroll.inner, padding=(4, 2))
+        hdr.pack(fill="x")
+        ttk.Label(hdr, text="Компонент Windows", font=("Segoe UI", 9, "bold")).pack(side="left")
+        ttk.Label(hdr, text="Права", width=9, anchor="center", font=("Segoe UI", 9, "bold")).pack(side="right")
+        ttk.Label(hdr, text="Текущее состояние", width=32, anchor="e", font=("Segoe UI", 9, "bold")).pack(
+            side="right", padx=(0, 8)
+        )
+        ttk.Separator(self.sec_scroll.inner, orient="horizontal").pack(fill="x", pady=2)
+
+        for t in tweaks:
+            var = tk.BooleanVar(value=False)
+            self.sec_vars[t.key] = var
+            row = ttk.Frame(self.sec_scroll.inner, padding=(4, 3))
+            row.pack(fill="x")
+
+            chk = ttk.Checkbutton(
+                row,
+                text=t.title,
+                variable=var,
+                command=lambda desc=t.description: self.sec_desc.config(text=desc),
+            )
+            chk.pack(side="left", fill="x", expand=True)
+            chk.bind("<Enter>", lambda e, desc=t.description: self.sec_desc.config(text=desc))
+
+            st_color = "#9a5b00" if t.is_applied else "#006400"
+            ttk.Label(row, text="Админ", width=9, anchor="center", foreground="#666666").pack(side="right")
+            ttk.Label(row, text=t.status_text, width=32, anchor="e", foreground=st_color).pack(side="right", padx=(0, 8))
+
+    def apply_selected_sec(self, disable_feature: bool) -> None:
+        if self.is_busy:
+            return
+        selected = [t for t in self.sec_tweaks if self.sec_vars.get(t.key) and self.sec_vars[t.key].get()]
+        if not selected:
+            messagebox.showinfo("Ничего не выбрано", "Отметьте нужные пункты.")
+            return
+        if not self.admin:
+            messagebox.showwarning("Нужны права администратора", "Перезапустите утилиту от администратора.")
+            return
+        action = "ОТКЛЮЧИТЬ" if disable_feature else "ВКЛЮЧИТЬ обратно"
+        if not messagebox.askyesno(
+            "Подтверждение",
+            f"Вы уверены, что хотите {action} выбранные компоненты ({len(selected)})?",
+        ):
+            return
+
+        self._set_busy(True)
+
+        def worker() -> None:
+            logs = []
+            for t in selected:
+                try:
+                    res = apply_security_tweak(t.key, disable_feature)
+                    logs.append(f"• {t.title}: {res}")
+                except Exception as exc:
+                    logs.append(f"• {t.title}: ошибка ({exc})")
+            self.after(0, lambda: self._on_sec_done(logs))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_sec_done(self, logs: list[str]) -> None:
+        self._set_busy(False)
+        self.refresh_sec_tweaks()
         messagebox.showinfo("Готово", "\n".join(logs))
 
 
