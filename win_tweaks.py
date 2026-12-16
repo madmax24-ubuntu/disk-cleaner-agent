@@ -942,6 +942,27 @@ def get_security_tweaks() -> list[PerfTweak]:
     uac_sys = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
     uac_off = _reg_read(winreg.HKEY_LOCAL_MACHINE, uac_sys, "EnableLUA", 1) == 0
 
+    tel_off = (
+        _reg_read(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry", 1)
+        == 0
+        and _reg_read(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\DiagTrack", "Start", 2) == 4
+    )
+    wu_off = (
+        _reg_read(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU", "NoAutoUpdate", 0)
+        == 1
+        and _reg_read(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\wuauserv", "Start", 3) == 4
+    )
+    bloat_off = (
+        _reg_read(
+            winreg.HKEY_CURRENT_USER, r"Software\Policies\Microsoft\Windows\WindowsCopilot", "TurnOffWindowsCopilot", 0
+        )
+        == 1
+        and _reg_read(
+            winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\Microsoft\Windows\CloudContent", "DisableWindowsConsumerFeatures", 0
+        )
+        == 1
+    )
+
     return [
         PerfTweak(
             key="defender_off",
@@ -972,6 +993,33 @@ def get_security_tweaks() -> list[PerfTweak]:
             needs_admin=True,
             is_applied=uac_off,
             status_text="Отключён" if uac_off else "Включён",
+        ),
+        PerfTweak(
+            key="telemetry_full_off",
+            title="Отключить всю телеметрию и сбор данных Windows",
+            impact="Нет фоновой отправки данных",
+            description="Ставит AllowTelemetry=0, отключает рекламный ID, уведомления отзывов, DiagTrack и dmwappushservice.",
+            needs_admin=True,
+            is_applied=tel_off,
+            status_text="Отключена" if tel_off else "Включена",
+        ),
+        PerfTweak(
+            key="updates_full_off",
+            title="Полностью отключить обновления Windows",
+            impact="Нет фоновых скачиваний и ребутов",
+            description="Отключает автообновления через политики (NoAutoUpdate=1) и службы wuauserv / UsoSvc.",
+            needs_admin=True,
+            is_applied=wu_off,
+            status_text="Отключены" if wu_off else "Включены",
+        ),
+        PerfTweak(
+            key="bloat_components_off",
+            title="Отключить Copilot, Cortana, виджеты и рекламу Windows",
+            impact="Меньше фонового мусора и ОЗУ",
+            description="Отключает Copilot, Cortana, Новости/Виджеты на панели задач, рекомендации и автоустановку приложений Store.",
+            needs_admin=True,
+            is_applied=bloat_off,
+            status_text="Отключены" if bloat_off else "Включены",
         ),
     ]
 
@@ -1034,5 +1082,78 @@ def apply_security_tweak(key: str, enable: bool) -> str:
         _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "ConsentPromptBehaviorAdmin", 5)
         _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "PromptOnSecureDesktop", 1)
         return "UAC включён обратно (потребуется перезагрузка)."
+
+    if key == "telemetry_full_off":
+        dc = r"SOFTWARE\Policies\Microsoft\Windows\DataCollection"
+        adv = r"SOFTWARE\Microsoft\Windows\CurrentVersion\AdvertisingInfo"
+        priv = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Privacy"
+        if enable:
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, dc, "AllowTelemetry", 0)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, dc, "DoNotShowFeedbackNotifications", 1)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, dc, "DisableOneSettingsDownloads", 1)
+            _reg_write_dword(winreg.HKEY_CURRENT_USER, adv, "Enabled", 0)
+            _reg_write_dword(winreg.HKEY_CURRENT_USER, priv, "TailoredExperiencesWithDiagnosticDataEnabled", 0)
+            for svc in ("DiagTrack", "dmwappushservice"):
+                _run_cmd(["sc", "stop", svc])
+                _run_cmd(["sc", "config", svc, "start=", "disabled"])
+            return "Вся телеметрия отключена."
+        for name in ("AllowTelemetry", "DoNotShowFeedbackNotifications", "DisableOneSettingsDownloads"):
+            _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, dc, name)
+        _reg_write_dword(winreg.HKEY_CURRENT_USER, adv, "Enabled", 1)
+        _reg_write_dword(winreg.HKEY_CURRENT_USER, priv, "TailoredExperiencesWithDiagnosticDataEnabled", 1)
+        for svc in ("DiagTrack", "dmwappushservice"):
+            _run_cmd(["sc", "config", svc, "start=", "auto"])
+            _run_cmd(["sc", "start", svc])
+        return "Телеметрия возвращена к настройкам по умолчанию."
+
+    if key == "updates_full_off":
+        wu_pol = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU"
+        if enable:
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, wu_pol, "NoAutoUpdate", 1)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, wu_pol, "AUOptions", 1)
+            for svc in ("wuauserv", "UsoSvc"):
+                _run_cmd(["sc", "stop", svc])
+                _run_cmd(["sc", "config", svc, "start=", "disabled"])
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\wuauserv", "Start", 4)
+            return "Обновления Windows полностью отключены."
+        _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, wu_pol, "NoAutoUpdate")
+        _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, wu_pol, "AUOptions")
+        for svc in ("wuauserv", "UsoSvc"):
+            _run_cmd(["sc", "config", svc, "start=", "demand"])
+        _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\wuauserv", "Start", 3)
+        return "Обновления Windows включены обратно (режим по требованию)."
+
+    if key == "bloat_components_off":
+        cop = r"Software\Policies\Microsoft\Windows\WindowsCopilot"
+        cloud = r"SOFTWARE\Policies\Microsoft\Windows\CloudContent"
+        search_pol = r"SOFTWARE\Policies\Microsoft\Windows\Windows Search"
+        feeds = r"SOFTWARE\Policies\Microsoft\Windows\Windows Feeds"
+        cdm = r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
+        if enable:
+            _reg_write_dword(winreg.HKEY_CURRENT_USER, cop, "TurnOffWindowsCopilot", 1)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, cop, "TurnOffWindowsCopilot", 1)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, search_pol, "AllowCortana", 0)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, feeds, "EnableFeeds", 0)
+            _reg_write_dword(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarDa", 0)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, cloud, "DisableWindowsConsumerFeatures", 1)
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, cloud, "DisableSoftLanding", 1)
+            for val_name in (
+                "SubscribedContent-338388Enabled",
+                "SubscribedContent-338389Enabled",
+                "SubscribedContent-353694Enabled",
+                "SubscribedContent-353696Enabled",
+                "SystemPaneSuggestionsEnabled",
+                "SilentInstalledAppsEnabled",
+            ):
+                _reg_write_dword(winreg.HKEY_CURRENT_USER, cdm, val_name, 0)
+            return "Copilot, Cortana, виджеты и реклама отключены (перезапустите Проводник/ПК)."
+        _reg_delete_val(winreg.HKEY_CURRENT_USER, cop, "TurnOffWindowsCopilot")
+        _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, cop, "TurnOffWindowsCopilot")
+        _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, search_pol, "AllowCortana")
+        _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, feeds, "EnableFeeds")
+        _reg_write_dword(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarDa", 1)
+        _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, cloud, "DisableWindowsConsumerFeatures")
+        _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, cloud, "DisableSoftLanding")
+        return "Компоненты Windows (Copilot/виджеты/Store) возвращены по умолчанию."
 
     return "Неизвестная настройка."

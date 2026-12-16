@@ -321,7 +321,10 @@ class TestWinTweaksAudit(unittest.TestCase):
 
     def test_security_tweaks_list_and_mocked_apply(self) -> None:
         sec = win_tweaks.get_security_tweaks()
-        self.assertEqual([t.key for t in sec], ["defender_off", "firewall_off", "uac_off"])
+        self.assertEqual(
+            [t.key for t in sec],
+            ["defender_off", "firewall_off", "uac_off", "telemetry_full_off", "updates_full_off", "bloat_components_off"],
+        )
 
         with patch("win_tweaks._run_cmd", return_value=(0, "")) as mock_cmd:
             msg_off = win_tweaks.apply_security_tweak("firewall_off", True)
@@ -332,10 +335,19 @@ class TestWinTweaksAudit(unittest.TestCase):
             mock_cmd.assert_called_with(["netsh", "advfirewall", "set", "allprofiles", "state", "on"])
             self.assertIn("включён", msg_on)
 
-        with patch("win_tweaks._reg_write_dword") as mock_reg:
+        with patch("win_tweaks._reg_write_dword") as mock_reg, patch("win_tweaks._run_cmd", return_value=(0, "")):
             msg_uac = win_tweaks.apply_security_tweak("uac_off", True)
             self.assertEqual(mock_reg.call_count, 3)
             self.assertIn("отключён", msg_uac)
+
+            msg_tel = win_tweaks.apply_security_tweak("telemetry_full_off", True)
+            self.assertIn("отключена", msg_tel)
+
+            msg_wu = win_tweaks.apply_security_tweak("updates_full_off", True)
+            self.assertIn("отключены", msg_wu)
+
+            msg_bloat = win_tweaks.apply_security_tweak("bloat_components_off", True)
+            self.assertIn("отключены", msg_bloat)
 
     def test_windows_old_uses_native_cleanmgr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
