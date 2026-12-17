@@ -308,11 +308,51 @@ class TestFinalStabilization(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 win_tweaks._stop_and_disable_service("DiagTrack")
 
-        with patch("win_tweaks._get_service_state", side_effect=["running", "stopped"]), patch(
+        with patch("win_tweaks._get_service_state", side_effect=["running", "stopped", "stopped"]), patch(
             "win_tweaks._run_cmd", return_value=(0, "")
         ), patch("win_tweaks._reg_read", return_value=2):
             with self.assertRaises(RuntimeError):
                 win_tweaks._stop_and_disable_service("DiagTrack")
+
+        with patch("win_tweaks._get_service_state", side_effect=["stopped", "stopped"]), patch(
+            "win_tweaks._run_cmd", return_value=(0, "")
+        ), patch("win_tweaks._reg_read", return_value=None):
+            with self.assertRaises(RuntimeError):
+                win_tweaks._stop_and_disable_service("DiagTrack")
+
+        svc_entry = {"name": "DiagTrack", "start_type": 2, "running": True}
+        with patch("win_tweaks._reg_write_dword"), patch("win_tweaks._run_cmd", return_value=(0, "")), patch(
+            "win_tweaks._reg_read", return_value=None
+        ), patch("win_tweaks._get_service_state", return_value="running"):
+            err = win_tweaks._restore_service_entry(svc_entry)
+            self.assertIsNotNone(err)
+            self.assertIn("None", err)
+
+    def test_safe_rmtree_deletes_nested_and_blocks_reparse_point(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nested_dir"
+            sub = root / "sub"
+            sub.mkdir(parents=True)
+            (sub / "a.txt").write_text("123", encoding="utf-8")
+            (root / "b.txt").write_text("456", encoding="utf-8")
+            fid = scanner.get_file_identity(str(root))
+            res = deleter.delete_path(
+                str(root), SAFE, permanent=True, allow_dir_delete=True, expected_kind="dir", expected_file_id=fid, require_file_id=True
+            )
+            self.assertEqual(res.status, "deleted")
+            self.assertFalse(root.exists())
+
+            root2 = Path(tmp) / "dir_with_junction"
+            sub2 = root2 / "sub_j"
+            sub2.mkdir(parents=True)
+            (root2 / "ok.txt").write_text("x", encoding="utf-8")
+            orig_rp = deleter.is_reparse_point_path
+            with patch("deleter.is_reparse_point_path", side_effect=lambda p: str(sub2) in p or orig_rp(p)):
+                res2 = deleter.delete_path(
+                    str(root2), SAFE, permanent=True, allow_dir_delete=True, expected_kind="dir", expected_file_id=scanner.get_file_identity(str(root2)), require_file_id=True
+                )
+                self.assertEqual(res2.status, "error")
+                self.assertIn("reparse point", res2.error)
 
     def test_power_plan_no_duplicate_on_reapply_and_deletes_created_on_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -323,8 +363,10 @@ class TestFinalStabilization(unittest.TestCase):
                 "win_tweaks._run_cmd",
                 side_effect=[
                     (0, f"Power Scheme GUID: {orig_guid}  (Balanced)"),
+                    (0, f"Power Scheme GUID: {orig_guid}  (Balanced)"),
                     (0, f"Power Scheme GUID: {new_guid}  (Ultimate)"),
                     (0, ""),
+                    (0, f"Power Scheme GUID: {orig_guid}\nPower Scheme GUID: {new_guid}"),
                     (0, ""),
                     (0, ""),
                     (0, ""),
@@ -341,6 +383,52 @@ class TestFinalStabilization(unittest.TestCase):
                 self.assertIn("восстановлено", msg_rb)
                 mock_cmd.assert_any_call(["powercfg", "/setactive", orig_guid])
                 mock_cmd.assert_any_call(["powercfg", "/delete", new_guid])
+
+    def test_power_plan_list_diff_fallback_and_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tweaks_state.json"
+            orig_guid = "381b4222-f694-41f0-9685-ff5bb260df2e"
+            new_guid = "22222222-3333-4444-5555-666666666666"
+            with patch("win_tweaks._state_backup_path", return_value=p), patch(
+                "win_tweaks._run_cmd",
+                side_effect=[
+                    (0, f"Power Scheme GUID: {orig_guid}"),
+                    (0, f"Power Scheme GUID: {orig_guid}"),
+                    (0, "ok without guid"),
+                    (0, f"Power Scheme GUID: {orig_guid}\nPower Scheme GUID: {new_guid}"),
+                    (0, ""),
+                ],
+            ):
+                msg = win_tweaks.apply_perf_tweak("power_plan", True)
+                self.assertIn("обновлён", msg)
+                self.assertEqual(win_tweaks._load_tweaks_state()["power_plan"]["created_guid"], new_guid)
+
+            p2 = Path(tmp) / "tweaks_state2.json"
+            with patch("win_tweaks._state_backup_path", return_value=p2), patch(
+                "win_tweaks._run_cmd",
+                side_effect=[
+                    (0, f"Power Scheme GUID: {orig_guid}"),
+                    (0, f"Power Scheme GUID: {orig_guid}"),
+                    (1, "dup failed"),
+                    (0, ""),
+                ],
+            ):
+                msg_err = win_tweaks.apply_perf_tweak("power_plan", True)
+                self.assertIn("Ошибка применения", msg_err)
+
+            p3 = Path(tmp) / "tweaks_state3.json"
+            with patch("win_tweaks._state_backup_path", return_value=p3), patch(
+                "win_tweaks._run_cmd",
+                side_effect=[
+                    (0, f"Power Scheme GUID: {orig_guid}"),
+                    (0, f"Power Scheme GUID: {orig_guid}"),
+                    (0, "no guid"),
+                    (0, f"Power Scheme GUID: {orig_guid}"),
+                    (0, ""),
+                ],
+            ):
+                msg_amb = win_tweaks.apply_perf_tweak("power_plan", True)
+                self.assertIn("не удалось однозначно", msg_amb.lower())
 
 
 if __name__ == "__main__":

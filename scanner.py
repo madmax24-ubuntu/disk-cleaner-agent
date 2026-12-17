@@ -314,7 +314,9 @@ def scan_drive(
                             entry.path, min_file_bytes, large_files, dev_artifacts, collect_dev, dir_cache, skipped_dirs
                         )
                         if sz >= min_dir_bytes:
-                            result.root_dirs.append(ScanItem(path=entry.path, size_bytes=sz, kind="dir"))
+                            result.root_dirs.append(
+                                ScanItem(path=entry.path, size_bytes=sz, kind="dir", file_id=get_file_identity(entry.path))
+                            )
                 except OSError as exc:
                     skipped_dirs.append((entry.path, str(exc)))
                     continue
@@ -373,7 +375,9 @@ def scan_drive(
                     if entry.is_dir(follow_symlinks=False) and not is_reparse_point(entry):
                         sz = dir_size_and_scan(entry.path, 10**15, [], None, False, dir_cache, skipped_dirs)
                         if sz >= min_dir_bytes:
-                            result.user_dirs.append(ScanItem(path=entry.path, size_bytes=sz, kind="dir"))
+                            result.user_dirs.append(
+                                ScanItem(path=entry.path, size_bytes=sz, kind="dir", file_id=get_file_identity(entry.path))
+                            )
         except OSError as exc:
             skipped_dirs.append((user_profile, str(exc)))
 

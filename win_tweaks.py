@@ -858,6 +858,18 @@ def _capture_nagle_interfaces() -> list[dict]:
     return items
 
 
+def _list_power_scheme_guids() -> set[str]:
+    code, out = _run_cmd(["powercfg", "/list"])
+    if code != 0:
+        raise RuntimeError(f"Ошибка powercfg /list ({code}): {out[:120]}")
+    guids: set[str] = set()
+    for line in out.splitlines():
+        g = _extract_power_guid(line)
+        if g:
+            guids.add(g.lower())
+    return guids
+
+
 def _capture_perf_snapshot(key: str) -> dict:
     snap: dict = {
         "registry": [_capture_reg_entry(r, s, n) for r, s, n in _PERF_REG_TARGETS.get(key, [])],
@@ -1024,19 +1036,28 @@ def apply_perf_tweak(key: str, enable: bool) -> str:
                 return "Готово."
             if key == "power_plan":
                 created_guid = snap.get("created_guid", "")
+                if created_guid:
+                    existing = _list_power_scheme_guids()
+                    if created_guid.lower() not in existing:
+                        created_guid = ""
                 if not created_guid:
+                    before_guids = _list_power_scheme_guids()
                     d_code, d_out = _run_cmd(["powercfg", "-duplicatescheme", "e9a42b02-d5df-448d-aa00-03f14749eb61"])
-                    created_guid = _extract_power_guid(d_out) if d_code == 0 else ""
-                    if created_guid:
-                        snap["created_guid"] = created_guid
-                        state["power_plan"] = snap
-                        _save_tweaks_state(state)
-                target_guid = created_guid or "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
-                code, out = _run_cmd(["powercfg", "/setactive", target_guid])
-                if code != 0 and not created_guid:
-                    code, out = _run_cmd(["powercfg", "/setactive", "e9a42b02-d5df-448d-aa00-03f14749eb61"])
+                    if d_code != 0:
+                        raise RuntimeError(f"powercfg -duplicatescheme ({d_code}): {d_out[:120]}")
+                    created_guid = _extract_power_guid(d_out)
+                    if not created_guid:
+                        after_guids = _list_power_scheme_guids()
+                        diff = after_guids - before_guids
+                        if len(diff) != 1:
+                            raise RuntimeError("Не удалось однозначно определить GUID созданной схемы питания через powercfg /list.")
+                        created_guid = next(iter(diff))
+                    snap["created_guid"] = created_guid
+                    state["power_plan"] = snap
+                    _save_tweaks_state(state)
+                code, out = _run_cmd(["powercfg", "/setactive", created_guid])
                 if code != 0:
-                    raise RuntimeError(f"powercfg setactive: {out[:100]}")
+                    raise RuntimeError(f"powercfg setactive {created_guid}: {out[:100]}")
                 return "План питания обновлён."
             if key == "mouse_raw":
                 _reg_write_sz(winreg.HKEY_CURRENT_USER, r"Control Panel\Mouse", "MouseSpeed", "0")
@@ -1318,8 +1339,10 @@ def _stop_and_disable_service(svc: str) -> None:
     if c_cfg != 0:
         raise RuntimeError(f"sc config {svc}: {o_cfg[:120]}")
     actual_start = _reg_read(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Services\{svc}", "Start", None)
-    if actual_start is not None and int(actual_start) != 4:
-        raise RuntimeError(f"Тип запуска службы {svc} не изменился на disabled (Start={actual_start}).")
+    if actual_start is None or int(actual_start) != 4:
+        raise RuntimeError(f"Не удалось подтвердить тип запуска службы {svc} = disabled (Start={actual_start}).")
+    if _get_service_state(svc) != "stopped":
+        raise RuntimeError(f"Служба {svc} не находится в состоянии stopped после настройки.")
 
 
 def _load_tweaks_state() -> dict:
@@ -1514,11 +1537,16 @@ def _restore_service_entry(entry: dict) -> str | None:
             if code != 0:
                 errors.append(f"sc config {svc}: {out[:100]}")
         actual_start = _reg_read(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Services\{svc}", "Start", None)
-        if actual_start is not None and int(actual_start) != int(start_val):
-            errors.append(f"{svc} Start остался {actual_start} вместо {start_val}")
+        if actual_start is None or int(actual_start) != int(start_val):
+            errors.append(f"{svc} Start={actual_start} вместо {start_val}")
     want_running = bool(entry.get("running"))
     cur_state = _get_service_state(svc)
-    if want_running:
+    if cur_state == "pending":
+        _wait_service_state(svc, "running" if want_running else "stopped", 5.0)
+        cur_state = _get_service_state(svc)
+    if cur_state in {"error", "pending"}:
+        errors.append(f"Недостоверное состояние службы {svc}: {cur_state}")
+    elif want_running:
         if cur_state != "running":
             code, out = _run_cmd(["sc", "start", svc])
             if code != 0:

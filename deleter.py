@@ -162,6 +162,42 @@ def is_reparse_point_path(path: str) -> bool:
         return True
 
 
+def _safe_rmtree(dir_path: str, expected_dir_id: str | None = None) -> None:
+    if is_reparse_point_path(dir_path):
+        raise OSError("Обнаружен reparse point / symlink при удалении каталога")
+    if expected_dir_id:
+        actual_id = get_file_identity(dir_path)
+        if not actual_id or actual_id != expected_dir_id:
+            raise OSError("Идентификатор каталога изменился перед удалением")
+
+    post_order: list[str] = []
+    stack: list[tuple[str, bool]] = [(dir_path, False)]
+    while stack:
+        curr, visited = stack.pop()
+        if visited:
+            post_order.append(curr)
+            continue
+        if is_reparse_point_path(curr):
+            raise OSError(f"Пропущен вложенный reparse point / symlink: {curr}")
+        post_order.append(curr)
+        stack.append((curr, True))
+        post_order.pop()
+        with os.scandir(curr) as it:
+            for entry in it:
+                if is_reparse_point_path(entry.path):
+                    raise OSError(f"Обнаружен вложенный reparse point / symlink: {entry.path}")
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((entry.path, False))
+                else:
+                    fid = get_file_identity(entry.path)
+                    _delete_file_by_handle(entry.path, fid or None)
+
+    for d in post_order:
+        if is_reparse_point_path(d):
+            raise OSError(f"Обнаружен reparse point при удалении каталога: {d}")
+        os.rmdir(d)
+
+
 def _clear_temp_contents(path: str, permanent: bool) -> DeleteResult:
     deleted = 0
     skipped = 0
@@ -177,18 +213,23 @@ def _clear_temp_contents(path: str, permanent: bool) -> DeleteResult:
                 skipped += 1
                 last_err = "reparse point / symlink пропущен"
                 continue
+            entry_id = get_file_identity(entry.path)
+            if not entry_id:
+                skipped += 1
+                last_err = "не удалось получить идентификатор объекта"
+                continue
             if not permanent:
+                if get_file_identity(entry.path) != entry_id:
+                    skipped += 1
+                    last_err = "объект изменился перед отправкой в Корзину"
+                    continue
                 send_to_recycle_bin(entry.path)
                 deleted += 1
             elif entry.is_dir(follow_symlinks=False):
-                shutil.rmtree(entry.path, ignore_errors=False, onerror=_on_rm_error)
+                _safe_rmtree(entry.path, expected_dir_id=entry_id)
                 deleted += 1
             else:
-                try:
-                    os.chmod(entry.path, stat.S_IWRITE)
-                except OSError:
-                    pass
-                os.remove(entry.path)
+                _delete_file_by_handle(entry.path, entry_id)
                 deleted += 1
         except OSError as exc:
             skipped += 1
@@ -339,7 +380,7 @@ def delete_path(
                 return DeleteResult(path=norm, status="error", error="Файл остался на диске после удаления.")
             return DeleteResult(path=norm, status="deleted", deleted_count=1)
         if os.path.isdir(norm):
-            shutil.rmtree(norm, ignore_errors=False, onerror=_on_rm_error)
+            _safe_rmtree(norm, expected_dir_id=expected_file_id)
             if os.path.lexists(norm):
                 return DeleteResult(path=norm, status="error", error="Каталог остался на диске после удаления.")
             return DeleteResult(path=norm, status="deleted", deleted_count=1)

@@ -181,7 +181,7 @@ class TestDeleter(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             sub = Path(tmp) / "still_there"
             sub.mkdir()
-            with patch("deleter.shutil.rmtree"):
+            with patch("deleter._safe_rmtree"):
                 res = deleter.delete_path(str(sub), SAFE, permanent=True, allow_dir_delete=True)
                 self.assertEqual(res.status, "error")
                 self.assertIn("остался", res.error)
