@@ -171,6 +171,7 @@ def delete_path(
     safety: str,
     permanent: bool = False,
     allow_dir_delete: bool = False,
+    expected_kind: str | None = None,
 ) -> DeleteResult:
     norm = os.path.normpath(path)
     if safety == KEEP:
@@ -178,6 +179,11 @@ def delete_path(
 
     if not os.path.lexists(norm):
         return DeleteResult(path=norm, status="missing", error="Объект не найден на диске.")
+
+    if expected_kind == "file" and os.path.isdir(norm):
+        return DeleteResult(path=norm, status="blocked", error="Тип объекта изменился (ожидался файл, найден каталог).")
+    if expected_kind == "dir" and os.path.isfile(norm):
+        return DeleteResult(path=norm, status="blocked", error="Тип объекта изменился (ожидался каталог, найден файл).")
 
     if is_root_recycle_bin(norm):
         drive_letter = norm[0].upper()

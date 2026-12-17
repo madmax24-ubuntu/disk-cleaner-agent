@@ -190,7 +190,13 @@ def run_safe_cleanup(items: list[ClassifiedItem], permanent: bool = False) -> No
         kind_note = " [КАТАЛОГ с содержимым]" if item.kind == "dir" else ""
         ans = input(f"Удалить{kind_note} {item.path} ({fmt_gb(item.size_bytes).strip()})? [y/N]: ").strip().lower()
         if ans == "y":
-            res = delete_path(item.path, item.safety, permanent=permanent, allow_dir_delete=(item.kind == "dir"))
+            res = delete_path(
+                item.path,
+                item.safety,
+                permanent=permanent,
+                allow_dir_delete=(item.kind == "dir"),
+                expected_kind=item.kind,
+            )
             print(" ", _format_delete_result(res))
 
 
@@ -249,6 +255,7 @@ def run_interactive_menu(
                         item.safety,
                         permanent=permanent,
                         allow_dir_delete=(item.kind == "dir"),
+                        expected_kind=item.kind,
                     )
                     print(f"  {item.path}: {_format_delete_result(res)}")
                 _, _, new_free = get_disk_usage(scan.drive)

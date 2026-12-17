@@ -326,28 +326,156 @@ class TestWinTweaksAudit(unittest.TestCase):
             ["defender_off", "firewall_off", "uac_off", "telemetry_full_off", "updates_full_off", "bloat_components_off"],
         )
 
-        with patch("win_tweaks._run_cmd", return_value=(0, "")) as mock_cmd:
-            msg_off = win_tweaks.apply_security_tweak("firewall_off", True)
-            mock_cmd.assert_called_with(["netsh", "advfirewall", "set", "allprofiles", "state", "off"])
-            self.assertIn("отключён", msg_off)
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "backups" / "tweaks_state.json"
+            reg_store: dict[tuple[str, str, str], tuple[int, object]] = {
+                ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "EnableLUA"): (4, 1),
+                ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "ConsentPromptBehaviorAdmin"): (4, 2),
+                ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "PromptOnSecureDesktop"): (4, 0),
+            }
 
-            msg_on = win_tweaks.apply_security_tweak("firewall_off", False)
-            mock_cmd.assert_called_with(["netsh", "advfirewall", "set", "allprofiles", "state", "on"])
-            self.assertIn("включён", msg_on)
+            def fake_capture(r: str, s: str, n: str) -> dict:
+                if (r, s, n) in reg_store:
+                    rt, val = reg_store[(r, s, n)]
+                    return {"root": r, "subkey": s, "name": n, "exists": True, "reg_type": rt, "value": val}
+                return {"root": r, "subkey": s, "name": n, "exists": False, "reg_type": None, "value": None}
 
-        with patch("win_tweaks._reg_write_dword") as mock_reg, patch("win_tweaks._run_cmd", return_value=(0, "")):
-            msg_uac = win_tweaks.apply_security_tweak("uac_off", True)
-            self.assertEqual(mock_reg.call_count, 3)
-            self.assertIn("отключён", msg_uac)
+            def fake_restore(entry: dict):
+                key_t = (entry["root"], entry["subkey"], entry["name"])
+                if not entry["exists"]:
+                    reg_store.pop(key_t, None)
+                else:
+                    reg_store[key_t] = (entry["reg_type"], entry["value"])
+                return None
 
-            msg_tel = win_tweaks.apply_security_tweak("telemetry_full_off", True)
-            self.assertIn("отключена", msg_tel)
+            def fake_write_dword(root: int, subkey: str, name: str, value: int) -> None:
+                rname = "HKLM" if root == win_tweaks.winreg.HKEY_LOCAL_MACHINE else "HKCU"
+                reg_store[(rname, subkey, name)] = (4, int(value))
 
-            msg_wu = win_tweaks.apply_security_tweak("updates_full_off", True)
-            self.assertIn("отключены", msg_wu)
+            with patch("win_tweaks._state_backup_path", return_value=state_file), patch(
+                "win_tweaks._capture_reg_entry", side_effect=fake_capture
+            ), patch("win_tweaks._restore_reg_entry", side_effect=fake_restore), patch(
+                "win_tweaks._reg_write_dword", side_effect=fake_write_dword
+            ):
+                msg_on = win_tweaks.apply_security_tweak("uac_off", True)
+                self.assertIn("отключён", msg_on)
+                self.assertEqual(
+                    reg_store[("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "ConsentPromptBehaviorAdmin")],
+                    (4, 0),
+                )
+                self.assertTrue(state_file.exists())
 
-            msg_bloat = win_tweaks.apply_security_tweak("bloat_components_off", True)
-            self.assertIn("отключены", msg_bloat)
+                msg_off = win_tweaks.apply_security_tweak("uac_off", False)
+                self.assertIn("восстановлено", msg_off)
+                self.assertEqual(
+                    reg_store[("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "ConsentPromptBehaviorAdmin")],
+                    (4, 2),
+                )
+                self.assertEqual(
+                    reg_store[("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "PromptOnSecureDesktop")],
+                    (4, 0),
+                )
+
+    def test_firewall_and_service_exact_rollback_and_partial_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "backups" / "tweaks_state.json"
+
+            with patch("win_tweaks._state_backup_path", return_value=state_file), patch(
+                "win_tweaks._capture_firewall_profiles",
+                return_value={"domain": True, "private": False, "public": True},
+            ), patch("win_tweaks._run_cmd", return_value=(0, "")) as mock_cmd:
+                msg_fw = win_tweaks.apply_security_tweak("firewall_off", True)
+                self.assertIn("отключён", msg_fw)
+
+                msg_fw_rb = win_tweaks.apply_security_tweak("firewall_off", False)
+                self.assertIn("восстановлено", msg_fw_rb)
+                mock_cmd.assert_any_call(["netsh", "advfirewall", "set", "domainprofile", "state", "on"])
+                mock_cmd.assert_any_call(["netsh", "advfirewall", "set", "privateprofile", "state", "off"])
+                mock_cmd.assert_any_call(["netsh", "advfirewall", "set", "publicprofile", "state", "on"])
+
+            with patch("win_tweaks._state_backup_path", return_value=state_file), patch(
+                "win_tweaks._capture_reg_entry",
+                side_effect=lambda r, s, n: {"root": r, "subkey": s, "name": n, "exists": False, "reg_type": None, "value": None},
+            ), patch(
+                "win_tweaks._capture_service_entry",
+                side_effect=lambda svc: {"name": svc, "start_type": 3 if svc == "DiagTrack" else 2, "running": svc != "DiagTrack"},
+            ), patch("win_tweaks._reg_write_dword"), patch(
+                "win_tweaks._restore_security_snapshot", return_value=[]
+            ) as mock_auto_rb, patch(
+                "win_tweaks._run_cmd",
+                side_effect=[(0, ""), (0, ""), (0, ""), (1, "access denied")],
+            ):
+                msg_fail = win_tweaks.apply_security_tweak("telemetry_full_off", True)
+                self.assertIn("автооткат", msg_fail)
+                mock_auto_rb.assert_called_once()
+                self.assertTrue(state_file.exists())
+
+            with patch("win_tweaks._state_backup_path", return_value=state_file):
+                missing_msg = win_tweaks.apply_security_tweak("updates_full_off", False)
+                self.assertIn("не найдена", missing_msg)
+
+    def test_get_compressed_file_size_unsigned_and_invalid(self) -> None:
+        class FakeKernel32:
+            def __init__(self, low: int, high: int, err: int) -> None:
+                self._low = low
+                self._high = high
+                self._err = err
+
+            def GetCompressedFileSizeW(self, path, high_ptr):
+                high_ptr._obj.value = self._high
+                return self._low
+
+        with patch("scanner.os.name", "nt"), patch("scanner.ctypes.set_last_error"):
+            with patch("scanner._kernel32", FakeKernel32(0x80000000, 0, 0)), patch(
+                "scanner.ctypes.get_last_error", return_value=0
+            ):
+                self.assertEqual(get_allocated_size("dummy.vhdx", 123), 2147483648)
+
+            with patch("scanner._kernel32", FakeKernel32(0x80000000, 1, 0)), patch(
+                "scanner.ctypes.get_last_error", return_value=0
+            ):
+                self.assertEqual(get_allocated_size("dummy.vhdx", 123), (1 << 32) | 0x80000000)
+
+            with patch("scanner._kernel32", FakeKernel32(0xFFFFFFFF, 0, 0)), patch(
+                "scanner.ctypes.get_last_error", return_value=0
+            ):
+                self.assertEqual(get_allocated_size("dummy.vhdx", 123), 0xFFFFFFFF)
+
+            with patch("scanner._kernel32", FakeKernel32(0xFFFFFFFF, 0, 5)), patch(
+                "scanner.ctypes.get_last_error", return_value=5
+            ):
+                self.assertEqual(get_allocated_size("dummy.vhdx", 123), 123)
+
+    def test_deleter_expected_kind_blocks_type_swap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "changed_to_dir"
+            d.mkdir()
+            res = deleter.delete_path(str(d), SAFE, permanent=False, allow_dir_delete=True, expected_kind="file")
+            self.assertEqual(res.status, "blocked")
+            self.assertIn("Тип объекта изменился", res.error)
+
+    def test_gui_unapplied_selector_skips_security_keys(self) -> None:
+        import gui
+
+        class DummyVar:
+            def __init__(self) -> None:
+                self.val = False
+
+            def set(self, v: bool) -> None:
+                self.val = v
+
+        dummy = type("DummyApp", (), {})()
+        dummy.perf_tweaks = [
+            win_tweaks.PerfTweak("dvr_off", "t1", "i1", "d1", True, False, ""),
+            win_tweaks.PerfTweak("defender_off", "t2", "i2", "d2", True, False, ""),
+            win_tweaks.PerfTweak("firewall_off", "t3", "i3", "d3", True, False, ""),
+        ]
+        dummy.perf_vars = {t.key: DummyVar() for t in dummy.perf_tweaks}
+        dummy.sec_keys = {"defender_off", "firewall_off"}
+        gui.DiskCleanerApp._select_unapplied_tweaks(dummy)
+        self.assertTrue(dummy.perf_vars["dvr_off"].val)
+        self.assertFalse(dummy.perf_vars["defender_off"].val)
+        self.assertFalse(dummy.perf_vars["firewall_off"].val)
 
     def test_windows_old_uses_native_cleanmgr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

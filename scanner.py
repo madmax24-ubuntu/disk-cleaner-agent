@@ -6,7 +6,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+FILE_ATTRIBUTE_SPARSE_FILE = 0x0200
 INVALID_FILE_SIZE = 0xFFFFFFFF
+
+if os.name == "nt":
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.GetCompressedFileSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+    _kernel32.GetCompressedFileSizeW.restype = wintypes.DWORD
+else:
+    _kernel32 = None
 
 
 @dataclass
@@ -53,15 +61,16 @@ def is_reparse_point(entry: os.DirEntry) -> bool:
 
 
 def get_allocated_size(path: str, fallback_size: int) -> int:
-    if os.name != "nt":
+    if os.name != "nt" or _kernel32 is None:
         return fallback_size
     try:
         high = wintypes.DWORD(0)
-        ctypes.windll.kernel32.SetLastError(0)
-        low = ctypes.windll.kernel32.GetCompressedFileSizeW(ctypes.c_wchar_p(path), ctypes.byref(high))
-        if low == INVALID_FILE_SIZE and ctypes.windll.kernel32.GetLastError() != 0:
+        ctypes.set_last_error(0)
+        low = _kernel32.GetCompressedFileSizeW(path, ctypes.byref(high))
+        err = ctypes.get_last_error()
+        if low == INVALID_FILE_SIZE and err != 0:
             return fallback_size
-        return (high.value << 32) | low
+        return (int(high.value) << 32) | int(low)
     except Exception:
         return fallback_size
 
@@ -123,7 +132,8 @@ def dir_size_and_scan(
                         if entry.is_file(follow_symlinks=False):
                             st = entry.stat(follow_symlinks=False)
                             sz = st.st_size
-                            if entry.name.lower().endswith(".vhdx"):
+                            attrs = getattr(st, "st_file_attributes", 0)
+                            if entry.name.lower().endswith(".vhdx") or (attrs & FILE_ATTRIBUTE_SPARSE_FILE):
                                 sz = get_allocated_size(entry.path, sz)
                             local_files_sum += sz
                             if sz >= min_file_bytes:
@@ -215,7 +225,8 @@ def scan_drive(
                     if entry.is_file(follow_symlinks=False):
                         st = entry.stat(follow_symlinks=False)
                         sz = st.st_size
-                        if entry.name.lower().endswith(".vhdx"):
+                        attrs = getattr(st, "st_file_attributes", 0)
+                        if entry.name.lower().endswith(".vhdx") or (attrs & FILE_ATTRIBUTE_SPARSE_FILE):
                             sz = get_allocated_size(entry.path, sz)
                         if sz >= min_file_bytes:
                             large_files.append(ScanItem(path=entry.path, size_bytes=sz, kind="file"))

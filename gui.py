@@ -409,6 +409,7 @@ class DiskCleanerApp(tk.Tk):
                     item.safety,
                     permanent=permanent,
                     allow_dir_delete=(item.kind == "dir"),
+                    expected_kind=item.kind,
                 )
                 if res.status in {"recycled", "deleted"}:
                     removed_paths.add(item.path)
@@ -615,7 +616,7 @@ class DiskCleanerApp(tk.Tk):
         def worker() -> None:
             results: list[str] = []
             for item in sel:
-                res = delete_path(item.path, CAUTION, permanent=False, allow_dir_delete=False)
+                res = delete_path(item.path, CAUTION, permanent=False, allow_dir_delete=False, expected_kind="file")
                 if res.status == "recycled":
                     results.append(f"OK (в Корзину): {item.path}")
                 else:
@@ -780,7 +781,7 @@ class DiskCleanerApp(tk.Tk):
 
     def _select_unapplied_tweaks(self) -> None:
         for t in self.perf_tweaks:
-            if t.key in self.perf_vars:
+            if t.key in self.perf_vars and t.key not in self.sec_keys:
                 self.perf_vars[t.key].set(not t.is_applied)
 
     def refresh_perf_tweaks(self) -> None:

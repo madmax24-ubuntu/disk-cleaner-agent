@@ -1,9 +1,11 @@
 import ctypes
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import winreg
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -1024,13 +1026,255 @@ def get_security_tweaks() -> list[PerfTweak]:
     ]
 
 
-def apply_security_tweak(key: str, enable: bool) -> str:
+_SEC_REG_TARGETS: dict[str, list[tuple[str, str, str]]] = {
+    "defender_off": [
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows Defender", "DisableAntiSpyware"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows Defender", "DisableAntiVirus"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableRealtimeMonitoring"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableBehaviorMonitoring"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableOnAccessProtection"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableScanOnRealtimeEnable"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows Defender\Spynet", "SpynetReporting"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows Defender\Spynet", "SubmitSamplesConsent"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows Defender\MpEngine", "MpEnablePus"),
+    ],
+    "uac_off": [
+        ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "EnableLUA"),
+        ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "ConsentPromptBehaviorAdmin"),
+        ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "PromptOnSecureDesktop"),
+    ],
+    "telemetry_full_off": [
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows\DataCollection", "DoNotShowFeedbackNotifications"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows\DataCollection", "DisableOneSettingsDownloads"),
+        ("HKCU", r"SOFTWARE\Microsoft\Windows\CurrentVersion\AdvertisingInfo", "Enabled"),
+        ("HKCU", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Privacy", "TailoredExperiencesWithDiagnosticDataEnabled"),
+    ],
+    "updates_full_off": [
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU", "NoAutoUpdate"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU", "AUOptions"),
+    ],
+    "bloat_components_off": [
+        ("HKCU", r"Software\Policies\Microsoft\Windows\WindowsCopilot", "TurnOffWindowsCopilot"),
+        ("HKLM", r"Software\Policies\Microsoft\Windows\WindowsCopilot", "TurnOffWindowsCopilot"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowCortana"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows\Windows Feeds", "EnableFeeds"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarDa"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows\CloudContent", "DisableWindowsConsumerFeatures"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows\CloudContent", "DisableSoftLanding"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338388Enabled"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338389Enabled"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-353694Enabled"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-353696Enabled"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SystemPaneSuggestionsEnabled"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SilentInstalledAppsEnabled"),
+    ],
+}
+
+_SEC_SVC_TARGETS: dict[str, list[str]] = {
+    "telemetry_full_off": ["DiagTrack", "dmwappushservice"],
+    "updates_full_off": ["wuauserv", "UsoSvc"],
+}
+
+
+def _state_backup_path() -> Path:
+    base = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+    return base / "backups" / "tweaks_state.json"
+
+
+def _load_tweaks_state() -> dict:
+    p = _state_backup_path()
+    if not p.exists():
+        return {}
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_tweaks_state(state: dict) -> None:
+    p = _state_backup_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _root_from_name(name: str) -> int:
+    return winreg.HKEY_LOCAL_MACHINE if name == "HKLM" else winreg.HKEY_CURRENT_USER
+
+
+def _capture_reg_entry(root_name: str, subkey: str, name: str) -> dict:
+    root = _root_from_name(root_name)
+    try:
+        with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ) as k:
+            val, reg_type = winreg.QueryValueEx(k, name)
+            if isinstance(val, bytes):
+                val = list(val)
+            return {"root": root_name, "subkey": subkey, "name": name, "exists": True, "reg_type": reg_type, "value": val}
+    except OSError:
+        return {"root": root_name, "subkey": subkey, "name": name, "exists": False, "reg_type": None, "value": None}
+
+
+def _restore_reg_entry(entry: dict) -> str | None:
+    root = _root_from_name(entry["root"])
+    subkey = entry["subkey"]
+    name = entry["name"]
+    try:
+        if not entry.get("exists"):
+            try:
+                with winreg.OpenKey(root, subkey, 0, winreg.KEY_SET_VALUE) as k:
+                    winreg.DeleteValue(k, name)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 2:
+                    return f"Реестр {entry['root']}\\{subkey}\\{name}: {exc}"
+            return None
+        val = entry["value"]
+        reg_type = entry["reg_type"]
+        if reg_type == winreg.REG_BINARY and isinstance(val, list):
+            val = bytes(val)
+        with winreg.CreateKeyEx(root, subkey, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, name, 0, reg_type, val)
+        return None
+    except OSError as exc:
+        return f"Реестр {entry['root']}\\{subkey}\\{name}: {exc}"
+
+
+def _capture_service_entry(svc_name: str) -> dict:
+    start_val = _reg_read(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Services\{svc_name}", "Start", None)
+    state = _get_service_state(svc_name)
+    return {"name": svc_name, "start_type": start_val, "running": state == "running"}
+
+
+def _restore_service_entry(entry: dict) -> str | None:
+    svc = entry["name"]
+    start_val = entry.get("start_type")
+    start_map = {0: "boot", 1: "system", 2: "auto", 3: "demand", 4: "disabled"}
+    errors: list[str] = []
+    if start_val is not None:
+        try:
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Services\{svc}", "Start", int(start_val))
+        except OSError as exc:
+            errors.append(f"{svc} Start: {exc}")
+        mode = start_map.get(int(start_val))
+        if mode:
+            code, out = _run_cmd(["sc", "config", svc, "start=", mode])
+            if code != 0:
+                errors.append(f"sc config {svc}: {out[:100]}")
+    if entry.get("running"):
+        if _get_service_state(svc) != "running":
+            code, out = _run_cmd(["sc", "start", svc])
+            if code != 0:
+                errors.append(f"sc start {svc}: {out[:100]}")
+    else:
+        if _get_service_state(svc) == "running":
+            code, out = _run_cmd(["sc", "stop", svc])
+            if code != 0:
+                errors.append(f"sc stop {svc}: {out[:100]}")
+    return "; ".join(errors) if errors else None
+
+
+def _capture_firewall_profiles() -> dict[str, bool]:
+    profiles: dict[str, bool] = {}
+    for prof in ("domain", "private", "public"):
+        code, out = _run_cmd(["netsh", "advfirewall", "show", f"{prof}profile", "state"])
+        if code != 0:
+            raise RuntimeError(f"Не удалось прочитать состояние Firewall ({prof}): {out[:120]}")
+        low = out.lower()
+        if "off" in low or "откл" in low:
+            profiles[prof] = False
+        elif "on" in low or "вкл" in low:
+            profiles[prof] = True
+        else:
+            raise RuntimeError(f"Неизвестный статус Firewall ({prof}): {out[:120]}")
+    return profiles
+
+
+def _restore_firewall_profiles(profiles: dict[str, bool]) -> list[str]:
+    errors: list[str] = []
+    for prof, is_on in profiles.items():
+        state = "on" if is_on else "off"
+        code, out = _run_cmd(["netsh", "advfirewall", "set", f"{prof}profile", "state", state])
+        if code != 0:
+            errors.append(f"Firewall {prof}: {out[:100]}")
+    return errors
+
+
+def _capture_security_snapshot(key: str) -> dict:
+    snap: dict = {
+        "registry": [_capture_reg_entry(r, s, n) for r, s, n in _SEC_REG_TARGETS.get(key, [])],
+        "services": [_capture_service_entry(svc) for svc in _SEC_SVC_TARGETS.get(key, [])],
+    }
+    if key == "firewall_off":
+        snap["firewall"] = _capture_firewall_profiles()
     if key == "defender_off":
-        pol = r"SOFTWARE\Policies\Microsoft\Windows Defender"
-        rtp = pol + r"\Real-Time Protection"
-        spynet = pol + r"\Spynet"
-        mpeng = pol + r"\MpEngine"
-        if enable:
+        code, out = _run_cmd(
+            ["powershell", "-NoProfile", "-Command", "(Get-MpPreference).DisableRealtimeMonitoring"]
+        )
+        if code == 0:
+            low = out.strip().lower()
+            snap["mp_realtime_disabled"] = low == "true"
+        else:
+            snap["mp_realtime_disabled"] = None
+    return snap
+
+
+def _restore_security_snapshot(key: str, snap: dict) -> list[str]:
+    errors: list[str] = []
+    for reg_entry in snap.get("registry", []):
+        err = _restore_reg_entry(reg_entry)
+        if err:
+            errors.append(err)
+    for svc_entry in snap.get("services", []):
+        err = _restore_service_entry(svc_entry)
+        if err:
+            errors.append(err)
+    if key == "firewall_off" and "firewall" in snap:
+        errors.extend(_restore_firewall_profiles(snap["firewall"]))
+    if key == "defender_off" and snap.get("mp_realtime_disabled") is not None:
+        val = "$true" if snap["mp_realtime_disabled"] else "$false"
+        code, out = _run_cmd(
+            ["powershell", "-NoProfile", "-Command", f"Set-MpPreference -DisableRealtimeMonitoring {val}"]
+        )
+        if code != 0:
+            errors.append(f"Set-MpPreference: {out[:100]}")
+    return errors
+
+
+def apply_security_tweak(key: str, enable: bool) -> str:
+    if key not in {"defender_off", "firewall_off", "uac_off", "telemetry_full_off", "updates_full_off", "bloat_components_off"}:
+        return "Неизвестная настройка."
+
+    state = _load_tweaks_state()
+
+    if not enable:
+        snap = state.get(key)
+        if not snap:
+            return "Откат невозможен: резервная копия исходного состояния не найдена."
+        errors = _restore_security_snapshot(key, snap)
+        if errors:
+            return f"Откат выполнен с ошибками (резервная копия сохранена): {'; '.join(errors[:5])}"
+        del state[key]
+        _save_tweaks_state(state)
+        reboot_note = " (потребуется перезагрузка)" if key in {"defender_off", "uac_off"} else ""
+        return f"Исходное состояние полностью восстановлено{reboot_note}."
+
+    if key not in state:
+        try:
+            state[key] = _capture_security_snapshot(key)
+            _save_tweaks_state(state)
+        except Exception as exc:
+            return f"Ошибка создания резервной копии до применения: {exc}"
+
+    snap = state[key]
+    try:
+        if key == "defender_off":
+            pol = r"SOFTWARE\Policies\Microsoft\Windows Defender"
+            rtp = pol + r"\Real-Time Protection"
+            spynet = pol + r"\Spynet"
+            mpeng = pol + r"\MpEngine"
             tp_note = ""
             if _is_tamper_protection_on():
                 tp_note = (
@@ -1049,45 +1293,23 @@ def apply_security_tweak(key: str, enable: bool) -> str:
             _run_cmd(["powershell", "-NoProfile", "-Command", "Set-MpPreference -DisableRealtimeMonitoring $true"])
             return f"Политики отключения Defender применены (потребуется перезагрузка).{tp_note}"
 
-        for sub, name in [
-            (pol, "DisableAntiSpyware"),
-            (pol, "DisableAntiVirus"),
-            (rtp, "DisableRealtimeMonitoring"),
-            (rtp, "DisableBehaviorMonitoring"),
-            (rtp, "DisableOnAccessProtection"),
-            (rtp, "DisableScanOnRealtimeEnable"),
-            (spynet, "SpynetReporting"),
-            (spynet, "SubmitSamplesConsent"),
-            (mpeng, "MpEnablePus"),
-        ]:
-            _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, sub, name)
-        _run_cmd(["powershell", "-NoProfile", "-Command", "Set-MpPreference -DisableRealtimeMonitoring $false"])
-        return "Политики отключения Defender сняты (потребуется перезагрузка)."
+        if key == "firewall_off":
+            code, out = _run_cmd(["netsh", "advfirewall", "set", "allprofiles", "state", "off"])
+            if code != 0:
+                raise RuntimeError(f"netsh код {code}: {out[:160]}")
+            return "Брандмауэр Windows отключён (исходные состояния профилей сохранены)."
 
-    if key == "firewall_off":
-        state = "off" if enable else "on"
-        code, out = _run_cmd(["netsh", "advfirewall", "set", "allprofiles", "state", state])
-        if code != 0:
-            return f"Ошибка netsh ({code}): {out[:160]}"
-        return f"Брандмауэр Windows {'отключён' if enable else 'включён'}."
-
-    if key == "uac_off":
-        uac_sys = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
-        if enable:
+        if key == "uac_off":
+            uac_sys = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "EnableLUA", 0)
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "ConsentPromptBehaviorAdmin", 0)
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "PromptOnSecureDesktop", 0)
-            return "UAC отключён (потребуется перезагрузка)."
-        _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "EnableLUA", 1)
-        _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "ConsentPromptBehaviorAdmin", 5)
-        _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "PromptOnSecureDesktop", 1)
-        return "UAC включён обратно (потребуется перезагрузка)."
+            return "UAC отключён (потребуется перезагрузка; исходные настройки сохранены)."
 
-    if key == "telemetry_full_off":
-        dc = r"SOFTWARE\Policies\Microsoft\Windows\DataCollection"
-        adv = r"SOFTWARE\Microsoft\Windows\CurrentVersion\AdvertisingInfo"
-        priv = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Privacy"
-        if enable:
+        if key == "telemetry_full_off":
+            dc = r"SOFTWARE\Policies\Microsoft\Windows\DataCollection"
+            adv = r"SOFTWARE\Microsoft\Windows\CurrentVersion\AdvertisingInfo"
+            priv = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Privacy"
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, dc, "AllowTelemetry", 0)
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, dc, "DoNotShowFeedbackNotifications", 1)
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, dc, "DisableOneSettingsDownloads", 1)
@@ -1095,41 +1317,28 @@ def apply_security_tweak(key: str, enable: bool) -> str:
             _reg_write_dword(winreg.HKEY_CURRENT_USER, priv, "TailoredExperiencesWithDiagnosticDataEnabled", 0)
             for svc in ("DiagTrack", "dmwappushservice"):
                 _run_cmd(["sc", "stop", svc])
-                _run_cmd(["sc", "config", svc, "start=", "disabled"])
-            return "Вся телеметрия отключена."
-        for name in ("AllowTelemetry", "DoNotShowFeedbackNotifications", "DisableOneSettingsDownloads"):
-            _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, dc, name)
-        _reg_write_dword(winreg.HKEY_CURRENT_USER, adv, "Enabled", 1)
-        _reg_write_dword(winreg.HKEY_CURRENT_USER, priv, "TailoredExperiencesWithDiagnosticDataEnabled", 1)
-        for svc in ("DiagTrack", "dmwappushservice"):
-            _run_cmd(["sc", "config", svc, "start=", "auto"])
-            _run_cmd(["sc", "start", svc])
-        return "Телеметрия возвращена к настройкам по умолчанию."
+                code, out = _run_cmd(["sc", "config", svc, "start=", "disabled"])
+                if code != 0:
+                    raise RuntimeError(f"sc config {svc}: {out[:120]}")
+            return "Вся телеметрия отключена (исходные состояния служб и реестра сохранены)."
 
-    if key == "updates_full_off":
-        wu_pol = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU"
-        if enable:
+        if key == "updates_full_off":
+            wu_pol = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU"
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, wu_pol, "NoAutoUpdate", 1)
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, wu_pol, "AUOptions", 1)
             for svc in ("wuauserv", "UsoSvc"):
                 _run_cmd(["sc", "stop", svc])
-                _run_cmd(["sc", "config", svc, "start=", "disabled"])
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\wuauserv", "Start", 4)
-            return "Обновления Windows полностью отключены."
-        _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, wu_pol, "NoAutoUpdate")
-        _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, wu_pol, "AUOptions")
-        for svc in ("wuauserv", "UsoSvc"):
-            _run_cmd(["sc", "config", svc, "start=", "demand"])
-        _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\wuauserv", "Start", 3)
-        return "Обновления Windows включены обратно (режим по требованию)."
+                code, out = _run_cmd(["sc", "config", svc, "start=", "disabled"])
+                if code != 0:
+                    raise RuntimeError(f"sc config {svc}: {out[:120]}")
+            return "Обновления Windows полностью отключены (исходные параметры сохранены)."
 
-    if key == "bloat_components_off":
-        cop = r"Software\Policies\Microsoft\Windows\WindowsCopilot"
-        cloud = r"SOFTWARE\Policies\Microsoft\Windows\CloudContent"
-        search_pol = r"SOFTWARE\Policies\Microsoft\Windows\Windows Search"
-        feeds = r"SOFTWARE\Policies\Microsoft\Windows\Windows Feeds"
-        cdm = r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
-        if enable:
+        if key == "bloat_components_off":
+            cop = r"Software\Policies\Microsoft\Windows\WindowsCopilot"
+            cloud = r"SOFTWARE\Policies\Microsoft\Windows\CloudContent"
+            search_pol = r"SOFTWARE\Policies\Microsoft\Windows\Windows Search"
+            feeds = r"SOFTWARE\Policies\Microsoft\Windows\Windows Feeds"
+            cdm = r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
             _reg_write_dword(winreg.HKEY_CURRENT_USER, cop, "TurnOffWindowsCopilot", 1)
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, cop, "TurnOffWindowsCopilot", 1)
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, search_pol, "AllowCortana", 0)
@@ -1146,14 +1355,11 @@ def apply_security_tweak(key: str, enable: bool) -> str:
                 "SilentInstalledAppsEnabled",
             ):
                 _reg_write_dword(winreg.HKEY_CURRENT_USER, cdm, val_name, 0)
-            return "Copilot, Cortana, виджеты и реклама отключены (перезапустите Проводник/ПК)."
-        _reg_delete_val(winreg.HKEY_CURRENT_USER, cop, "TurnOffWindowsCopilot")
-        _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, cop, "TurnOffWindowsCopilot")
-        _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, search_pol, "AllowCortana")
-        _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, feeds, "EnableFeeds")
-        _reg_write_dword(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarDa", 1)
-        _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, cloud, "DisableWindowsConsumerFeatures")
-        _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, cloud, "DisableSoftLanding")
-        return "Компоненты Windows (Copilot/виджеты/Store) возвращены по умолчанию."
+            return "Copilot, Cortana, виджеты и реклама отключены (исходные параметры сохранены)."
+    except Exception as exc:
+        rb_errors = _restore_security_snapshot(key, snap)
+        if rb_errors:
+            return f"Ошибка применения ({exc}); частичный откат также с ошибками: {'; '.join(rb_errors[:3])}"
+        return f"Ошибка применения ({exc}); выполнен автооткат к исходному состоянию."
 
     return "Неизвестная настройка."
