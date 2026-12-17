@@ -196,6 +196,7 @@ def run_safe_cleanup(items: list[ClassifiedItem], permanent: bool = False) -> No
                 permanent=permanent,
                 allow_dir_delete=(item.kind == "dir"),
                 expected_kind=item.kind,
+                expected_file_id=item.file_id or None,
             )
             print(" ", _format_delete_result(res))
 
@@ -256,6 +257,7 @@ def run_interactive_menu(
                         permanent=permanent,
                         allow_dir_delete=(item.kind == "dir"),
                         expected_kind=item.kind,
+                        expected_file_id=item.file_id or None,
                     )
                     print(f"  {item.path}: {_format_delete_result(res)}")
                 _, _, new_free = get_disk_usage(scan.drive)
@@ -292,6 +294,8 @@ def run_interactive_menu(
                     item.safety,
                     permanent=permanent,
                     allow_dir_delete=(item.kind == "dir"),
+                    expected_kind=item.kind,
+                    expected_file_id=item.file_id or None,
                 )
                 print(f"  {item.path}: {_format_delete_result(res)}")
             _, _, new_free = get_disk_usage(scan.drive)

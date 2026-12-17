@@ -17,6 +17,7 @@ class ClassifiedItem:
     explanation: str
     action_hint: str
     auto_cleanable: bool = False
+    file_id: str = ""
 
 
 KNOWN_TAG_RULES: dict[str, tuple[str, str, str, str, bool]] = {
@@ -280,10 +281,11 @@ def classify_file(item: ScanItem) -> ClassifiedItem:
         path=item.path,
         size_bytes=item.size_bytes,
         kind="file",
-        safety=CAUTION,
-        category="Крупный файл",
-        explanation="Крупный пользовательский или рабочий файл.",
+        safety=KEEP if _is_critical_system_path(p_low) else CAUTION,
+        category="Программа / система" if _is_critical_system_path(p_low) else "Крупный файл",
+        explanation="Файл в критическом системном каталоге." if _is_critical_system_path(p_low) else "Крупный пользовательский или рабочий файл.",
         action_hint="Проверить вручную перед удалением.",
+        file_id=item.file_id,
     )
 
 
@@ -357,6 +359,7 @@ def classify_results(scan: ScanResult) -> dict[str, list[ClassifiedItem]]:
                     explanation=exp,
                     action_hint=hint,
                     auto_cleanable=auto_clean,
+                    file_id=item.file_id,
                 )
             )
             seen_paths.add(norm_low)
@@ -367,6 +370,7 @@ def classify_results(scan: ScanResult) -> dict[str, list[ClassifiedItem]]:
         norm_low = os.path.normpath(item.path).lower()
         if norm_low not in seen_paths and not _is_nested_under(norm_low, classified_dirs):
             ci = classify_dev_artifact(item)
+            ci.file_id = item.file_id
             grouped[ci.safety].append(ci)
             seen_paths.add(norm_low)
             classified_dirs.append(norm_low)
@@ -375,6 +379,7 @@ def classify_results(scan: ScanResult) -> dict[str, list[ClassifiedItem]]:
         norm_low = os.path.normpath(item.path).lower()
         if norm_low not in seen_paths and not _is_nested_under(norm_low, classified_dirs):
             ci = classify_file(item)
+            ci.file_id = item.file_id
             grouped[ci.safety].append(ci)
             seen_paths.add(norm_low)
 

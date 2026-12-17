@@ -6,10 +6,18 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import winreg
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+STATE_VERSION = 1
+_STATE_LOCK = threading.RLock()
+
+
+class BackupStateError(RuntimeError):
+    pass
 
 
 def create_restore_point(description: str = "Disk Cleaner & Optimizer") -> str:
@@ -106,9 +114,13 @@ def _get_service_state(service_name: str) -> str:
     if code != 0:
         return "error"
     low = out.lower()
+    if "pending" in low or "ожидание" in low:
+        return "pending"
     if "running" in low or "выполняется" in low:
         return "running"
-    return "stopped"
+    if "stopped" in low or "остановлена" in low:
+        return "stopped"
+    return "error"
 
 
 def _reg_read(root: int, subkey: str, name: str, default=None):
@@ -853,17 +865,33 @@ def _capture_perf_snapshot(key: str) -> dict:
     }
     if key == "power_plan":
         code, out = _run_cmd(["powercfg", "/getactivescheme"])
-        snap["power_guid"] = _extract_power_guid(out) if code == 0 else ""
+        guid = _extract_power_guid(out) if code == 0 else ""
+        if code != 0 or not guid:
+            raise RuntimeError(f"Не удалось определить активную схему питания: {out[:120]}")
+        snap["power_guid"] = guid
     elif key == "usb_suspend":
-        _, out = _run_cmd(["powercfg", "/qh", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226"])
+        code, out = _run_cmd(["powercfg", "/qh", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226"])
+        if code != 0:
+            raise RuntimeError(f"Ошибка powercfg /qh для USB Suspend: {out[:120]}")
         ac, dc = _parse_ac_dc_hex(out)
+        if ac is None or dc is None:
+            raise RuntimeError("Не удалось извлечь оба индекса AC/DC для USB Selective Suspend.")
         snap["ac_dc"] = [ac, dc]
     elif key == "core_parking":
-        _, out = _run_cmd(["powercfg", "/qh", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES"])
+        code, out = _run_cmd(["powercfg", "/qh", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES"])
+        if code != 0:
+            raise RuntimeError(f"Ошибка powercfg /qh для CPMINCORES: {out[:120]}")
         ac, dc = _parse_ac_dc_hex(out)
+        if ac is None or dc is None:
+            raise RuntimeError("Не удалось извлечь оба индекса AC/DC для парковки ядер.")
         snap["ac_dc"] = [ac, dc]
     elif key == "bcd_timer":
-        _, out = _run_cmd(["bcdedit", "/enum", "{current}"])
+        code, out = _run_cmd(["bcdedit", "/enum", "{current}"])
+        if code != 0:
+            raise RuntimeError(f"Ошибка bcdedit /enum: {out[:120]}")
+        low = out.lower()
+        if "{current}" not in low and "identifier" not in low and "идентификатор" not in low:
+            raise RuntimeError("Некорректный вывод bcdedit /enum {current}.")
         bcd: dict[str, str | None] = {"disabledynamictick": None, "tscsyncpolicy": None, "useplatformclock": None}
         for line in out.splitlines():
             parts = line.strip().split()
@@ -887,33 +915,49 @@ def _restore_perf_snapshot(key: str, snap: dict) -> list[str]:
             errors.append(err)
     if key == "power_plan":
         guid = snap.get("power_guid", "")
-        if guid:
+        if not guid:
+            errors.append("Отсутствует исходный GUID схемы питания в снимке.")
+        else:
             code, out = _run_cmd(["powercfg", "/setactive", guid])
             if code != 0:
                 errors.append(f"powercfg setactive: {out[:100]}")
     elif key == "usb_suspend":
         ac, dc = snap.get("ac_dc", [None, None])
-        if ac is not None:
-            _run_cmd(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", str(int(ac, 16))])
-        if dc is not None:
-            _run_cmd(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", str(int(dc, 16))])
-        _run_cmd(["powercfg", "/setactive", "SCHEME_CURRENT"])
+        if ac is None or dc is None:
+            errors.append("В снимке USB Suspend отсутствуют значения AC/DC.")
+        else:
+            c1, o1 = _run_cmd(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", str(int(ac, 16))])
+            c2, o2 = _run_cmd(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", str(int(dc, 16))])
+            c3, o3 = _run_cmd(["powercfg", "/setactive", "SCHEME_CURRENT"])
+            for code, out, label in ((c1, o1, "AC"), (c2, o2, "DC"), (c3, o3, "setactive")):
+                if code != 0:
+                    errors.append(f"USB Suspend {label}: {out[:100]}")
     elif key == "core_parking":
         ac, dc = snap.get("ac_dc", [None, None])
-        if ac is not None:
-            _run_cmd(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", str(int(ac, 16))])
-        if dc is not None:
-            _run_cmd(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", str(int(dc, 16))])
-        _run_cmd(["powercfg", "/setactive", "SCHEME_CURRENT"])
-    elif key == "bcd_timer":
-        bcd = snap.get("bcd", {})
-        for b_key, b_val in bcd.items():
-            if b_val is None:
-                _run_cmd(["bcdedit", "/deletevalue", b_key])
-            else:
-                code, out = _run_cmd(["bcdedit", "/set", b_key, b_val])
+        if ac is None or dc is None:
+            errors.append("В снимке парковки ядер отсутствуют значения AC/DC.")
+        else:
+            c1, o1 = _run_cmd(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", str(int(ac, 16))])
+            c2, o2 = _run_cmd(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", str(int(dc, 16))])
+            c3, o3 = _run_cmd(["powercfg", "/setactive", "SCHEME_CURRENT"])
+            for code, out, label in ((c1, o1, "AC"), (c2, o2, "DC"), (c3, o3, "setactive")):
                 if code != 0:
-                    errors.append(f"bcdedit {b_key}: {out[:100]}")
+                    errors.append(f"Core Parking {label}: {out[:100]}")
+    elif key == "bcd_timer":
+        bcd = snap.get("bcd")
+        if not isinstance(bcd, dict):
+            errors.append("В снимке BCD отсутствуют исходные параметры.")
+        else:
+            for b_key, b_val in bcd.items():
+                if b_val is None:
+                    code, out = _run_cmd(["bcdedit", "/deletevalue", b_key])
+                    low = out.lower()
+                    if code != 0 and "not found" not in low and "не найден" not in low:
+                        errors.append(f"bcdedit delete {b_key}: {out[:100]}")
+                else:
+                    code, out = _run_cmd(["bcdedit", "/set", b_key, b_val])
+                    if code != 0:
+                        errors.append(f"bcdedit {b_key}: {out[:100]}")
     return errors
 
 
@@ -922,117 +966,134 @@ def apply_perf_tweak(key: str, enable: bool) -> str:
     if key not in valid_keys:
         return "Неизвестная настройка."
 
-    state = _load_tweaks_state()
-
-    if not enable:
-        snap = state.get(key)
-        if not snap:
-            return "Откат невозможен: резервная копия исходного состояния не найдена."
-        errors = _restore_perf_snapshot(key, snap)
-        if errors:
-            return f"Откат выполнен с ошибками (резервная копия сохранена): {'; '.join(errors[:5])}"
-        del state[key]
-        _save_tweaks_state(state)
-        return "Исходное состояние полностью восстановлено."
-
-    if key not in state:
+    with _STATE_LOCK:
         try:
-            state[key] = _capture_perf_snapshot(key)
-            _save_tweaks_state(state)
-        except Exception as exc:
-            return f"Ошибка создания резервной копии до применения: {exc}"
+            state = _load_tweaks_state()
+        except BackupStateError as exc:
+            return str(exc)
 
-    snap = state[key]
-    try:
-        if key == "dvr_off":
-            _reg_write_dword(winreg.HKEY_CURRENT_USER, r"System\GameConfigStore", "GameDVR_Enabled", 0)
-            _reg_write_dword(winreg.HKEY_CURRENT_USER, r"System\GameConfigStore", "GameDVR_FSEBehaviorMode", 2)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\Microsoft\Windows\GameDVR", "AllowGameDVR", 0)
-            return "Готово."
-        if key == "mpo_off":
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode", 5)
-            return "Готово (потребуется перезагрузка)."
-        if key == "hags":
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", 2)
-            return "Готово (потребуется перезагрузка)."
-        if key == "mmcss":
-            games_key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games"
-            sys_key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile"
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, games_key, "GPU Priority", 8)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, games_key, "Priority", 6)
-            _reg_write_sz(winreg.HKEY_LOCAL_MACHINE, games_key, "Scheduling Category", "High")
-            _reg_write_sz(winreg.HKEY_LOCAL_MACHINE, games_key, "SFIO Priority", "High")
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, sys_key, "NetworkThrottlingIndex", 0xFFFFFFFF)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, sys_key, "SystemResponsiveness", 0)
-            return "Готово."
-        if key == "power_plan":
-            _run_cmd(["powercfg", "-duplicatescheme", "e9a42b02-d5df-448d-aa00-03f14749eb61"])
-            code, _ = _run_cmd(["powercfg", "/setactive", "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"])
-            if code != 0:
-                code2, out2 = _run_cmd(["powercfg", "/setactive", "e9a42b02-d5df-448d-aa00-03f14749eb61"])
-                if code2 != 0:
-                    raise RuntimeError(f"powercfg: {out2[:100]}")
-            return "План питания обновлён."
-        if key == "mouse_raw":
-            _reg_write_sz(winreg.HKEY_CURRENT_USER, r"Control Panel\Mouse", "MouseSpeed", "0")
-            _reg_write_sz(winreg.HKEY_CURRENT_USER, r"Control Panel\Mouse", "MouseThreshold1", "0")
-            _reg_write_sz(winreg.HKEY_CURRENT_USER, r"Control Panel\Mouse", "MouseThreshold2", "0")
-            return "Настройки мыши обновлены."
-        if key == "game_mode":
-            _reg_write_dword(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\GameBar", "AllowAutoGameMode", 1)
-            return "Игровой режим обновлён."
-        if key == "bcd_timer":
-            for args in (
-                ["bcdedit", "/set", "disabledynamictick", "yes"],
-                ["bcdedit", "/set", "tscsyncpolicy", "Enhanced"],
-            ):
-                code, out = _run_cmd(args)
+        if not enable:
+            snap = state.get(key)
+            if not snap:
+                return "Откат невозможен: резервная копия исходного состояния не найдена."
+            errors = _restore_perf_snapshot(key, snap)
+            if errors:
+                return f"Откат выполнен с ошибками (резервная копия сохранена): {'; '.join(errors[:5])}"
+            del state[key]
+            try:
+                _save_tweaks_state(state)
+            except BackupStateError as exc:
+                return f"Настройка восстановлена, но ошибка обновления файла бэкапа: {exc}"
+            return "Исходное состояние полностью восстановлено."
+
+        if key not in state:
+            try:
+                state[key] = _capture_perf_snapshot(key)
+                _save_tweaks_state(state)
+            except Exception as exc:
+                return f"Ошибка создания резервной копии до применения: {exc}"
+
+        snap = state[key]
+        try:
+            if key == "dvr_off":
+                _reg_write_dword(winreg.HKEY_CURRENT_USER, r"System\GameConfigStore", "GameDVR_Enabled", 0)
+                _reg_write_dword(winreg.HKEY_CURRENT_USER, r"System\GameConfigStore", "GameDVR_FSEBehaviorMode", 2)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\Microsoft\Windows\GameDVR", "AllowGameDVR", 0)
+                return "Готово."
+            if key == "mpo_off":
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode", 5)
+                return "Готово (потребуется перезагрузка)."
+            if key == "hags":
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", 2)
+                return "Готово (потребуется перезагрузка)."
+            if key == "mmcss":
+                games_key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games"
+                sys_key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile"
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, games_key, "GPU Priority", 8)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, games_key, "Priority", 6)
+                _reg_write_sz(winreg.HKEY_LOCAL_MACHINE, games_key, "Scheduling Category", "High")
+                _reg_write_sz(winreg.HKEY_LOCAL_MACHINE, games_key, "SFIO Priority", "High")
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, sys_key, "NetworkThrottlingIndex", 0xFFFFFFFF)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, sys_key, "SystemResponsiveness", 0)
+                return "Готово."
+            if key == "power_plan":
+                _run_cmd(["powercfg", "-duplicatescheme", "e9a42b02-d5df-448d-aa00-03f14749eb61"])
+                code, _ = _run_cmd(["powercfg", "/setactive", "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"])
                 if code != 0:
-                    raise RuntimeError(f"bcdedit: {out[:100]}")
-            _run_cmd(["bcdedit", "/deletevalue", "useplatformclock"])
-            return "Параметры BCD обновлены (потребуется перезагрузка)."
-        if key == "usb_suspend":
-            _run_cmd(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", "0"])
-            _run_cmd(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", "0"])
-            _run_cmd(["powercfg", "/setactive", "SCHEME_CURRENT"])
-            return "USB Selective Suspend обновлён."
-        if key == "core_parking":
-            _run_cmd(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", "100"])
-            _run_cmd(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", "100"])
-            _run_cmd(["powercfg", "/setactive", "SCHEME_CURRENT"])
-            return "Параметры парковки ядер обновлены."
-        if key == "nagle_off":
-            _set_nagle(True)
-            return "Параметры TCPNoDelay обновлены."
-        if key == "diagtrack_off":
-            _run_cmd(["sc", "stop", "DiagTrack"])
-            code, out = _run_cmd(["sc", "config", "DiagTrack", "start=", "disabled"])
-            if code != 0:
-                raise RuntimeError(f"sc config DiagTrack: {out[:100]}")
-            return "Служба DiagTrack обновлена."
-        if key == "win32_prio":
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", 0x26)
-            return "Win32PrioritySeparation обновлён."
-        if key == "pwr_throt_off":
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff", 1)
-            return "Power Throttling обновлён (потребуется перезагрузка)."
-        if key == "bg_uwp_off":
-            _reg_write_dword(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", 1)
-            return "Фоновые UWP-приложения обновлены."
-        if key == "vbs_off":
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\DeviceGuard", "EnableVirtualizationBasedSecurity", 0)
-            _reg_write_dword(
-                winreg.HKEY_LOCAL_MACHINE,
-                r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
-                "Enabled",
-                0,
-            )
-            return "Параметры VBS/HVCI обновлены (потребуется перезагрузка)."
-    except Exception as exc:
-        rb_errors = _restore_perf_snapshot(key, snap)
-        if rb_errors:
-            return f"Ошибка применения ({exc}); частичный откат также с ошибками: {'; '.join(rb_errors[:3])}"
-        return f"Ошибка применения ({exc}); выполнен автооткат к исходному состоянию."
+                    code2, out2 = _run_cmd(["powercfg", "/setactive", "e9a42b02-d5df-448d-aa00-03f14749eb61"])
+                    if code2 != 0:
+                        raise RuntimeError(f"powercfg: {out2[:100]}")
+                return "План питания обновлён."
+            if key == "mouse_raw":
+                _reg_write_sz(winreg.HKEY_CURRENT_USER, r"Control Panel\Mouse", "MouseSpeed", "0")
+                _reg_write_sz(winreg.HKEY_CURRENT_USER, r"Control Panel\Mouse", "MouseThreshold1", "0")
+                _reg_write_sz(winreg.HKEY_CURRENT_USER, r"Control Panel\Mouse", "MouseThreshold2", "0")
+                return "Настройки мыши обновлены."
+            if key == "game_mode":
+                _reg_write_dword(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\GameBar", "AllowAutoGameMode", 1)
+                return "Игровой режим обновлён."
+            if key == "bcd_timer":
+                for args in (
+                    ["bcdedit", "/set", "disabledynamictick", "yes"],
+                    ["bcdedit", "/set", "tscsyncpolicy", "Enhanced"],
+                ):
+                    code, out = _run_cmd(args)
+                    if code != 0:
+                        raise RuntimeError(f"bcdedit: {out[:100]}")
+                del_code, del_out = _run_cmd(["bcdedit", "/deletevalue", "useplatformclock"])
+                del_low = del_out.lower()
+                if del_code != 0 and "not found" not in del_low and "не найден" not in del_low:
+                    raise RuntimeError(f"bcdedit delete useplatformclock: {del_out[:100]}")
+                return "Параметры BCD обновлены (потребуется перезагрузка)."
+            if key == "usb_suspend":
+                for args, lbl in (
+                    (["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", "0"], "AC"),
+                    (["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", "0"], "DC"),
+                    (["powercfg", "/setactive", "SCHEME_CURRENT"], "setactive"),
+                ):
+                    code, out = _run_cmd(args)
+                    if code != 0:
+                        raise RuntimeError(f"USB Suspend {lbl}: {out[:100]}")
+                return "USB Selective Suspend обновлён."
+            if key == "core_parking":
+                for args, lbl in (
+                    (["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", "100"], "AC"),
+                    (["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", "100"], "DC"),
+                    (["powercfg", "/setactive", "SCHEME_CURRENT"], "setactive"),
+                ):
+                    code, out = _run_cmd(args)
+                    if code != 0:
+                        raise RuntimeError(f"Core Parking {lbl}: {out[:100]}")
+                return "Параметры парковки ядер обновлены."
+            if key == "nagle_off":
+                _set_nagle(True)
+                return "Параметры TCPNoDelay обновлены."
+            if key == "diagtrack_off":
+                _stop_and_disable_service("DiagTrack")
+                return "Служба DiagTrack обновлена."
+            if key == "win32_prio":
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", 0x26)
+                return "Win32PrioritySeparation обновлён."
+            if key == "pwr_throt_off":
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff", 1)
+                return "Power Throttling обновлён (потребуется перезагрузка)."
+            if key == "bg_uwp_off":
+                _reg_write_dword(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", 1)
+                return "Фоновые UWP-приложения обновлены."
+            if key == "vbs_off":
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\DeviceGuard", "EnableVirtualizationBasedSecurity", 0)
+                _reg_write_dword(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
+                    "Enabled",
+                    0,
+                )
+                return "Параметры VBS/HVCI обновлены (потребуется перезагрузка)."
+        except Exception as exc:
+            rb_errors = _restore_perf_snapshot(key, snap)
+            if rb_errors:
+                return f"Ошибка применения ({exc}); частичный откат также с ошибками: {'; '.join(rb_errors[:3])}"
+            return f"Ошибка применения ({exc}); выполнен автооткат к исходному состоянию."
 
     return "Неизвестная настройка."
 
@@ -1216,22 +1277,72 @@ def _state_backup_path() -> Path:
     return _backups_dir() / "tweaks_state.json"
 
 
+def _stop_and_disable_service(svc: str) -> None:
+    if _get_service_state(svc) == "running":
+        c_stop, o_stop = _run_cmd(["sc", "stop", svc])
+        if c_stop != 0 and "1062" not in o_stop:
+            raise RuntimeError(f"sc stop {svc}: {o_stop[:120]}")
+    c_cfg, o_cfg = _run_cmd(["sc", "config", svc, "start=", "disabled"])
+    if c_cfg != 0:
+        raise RuntimeError(f"sc config {svc}: {o_cfg[:120]}")
+
+
 def _load_tweaks_state() -> dict:
     p = _state_backup_path()
     if not p.exists():
         return {}
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+        raw_text = p.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise BackupStateError(f"Ошибка чтения файла резервных копий ({p}): {exc}") from exc
+
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        corrupt_copy = p.with_name(f"tweaks_state.corrupt.{int(time.time())}.json")
+        try:
+            shutil.copy2(p, corrupt_copy)
+        except OSError:
+            pass
+        raise BackupStateError(
+            f"Файл резервных копий повреждён (сохранён для диагностики в {corrupt_copy.name}). "
+            "Новые изменения заблокированы до устранения проблемы."
+        ) from exc
+
+    if not isinstance(parsed, dict):
+        raise BackupStateError("Некорректная структура файла резервных копий (ожидался JSON-объект).")
+
+    if "version" in parsed and "tweaks" in parsed:
+        if parsed["version"] != STATE_VERSION or not isinstance(parsed["tweaks"], dict):
+            raise BackupStateError("Неподдерживаемая версия или структура файла резервных копий.")
+        tweaks = parsed["tweaks"]
+    else:
+        tweaks = parsed
+
+    for k, v in tweaks.items():
+        if not isinstance(k, str) or not isinstance(v, dict) or "registry" not in v:
+            raise BackupStateError(f"Повреждённая запись снимка '{k}' в файле резервных копий.")
+    return dict(tweaks)
 
 
 def _save_tweaks_state(state: dict) -> None:
     p = _state_backup_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, p)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({"version": STATE_VERSION, "tweaks": state}, ensure_ascii=False, indent=2)
+        tmp = p.with_name(f"{p.stem}.{os.getpid()}.{threading.get_ident()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        check = json.loads(tmp.read_text(encoding="utf-8"))
+        if check.get("version") != STATE_VERSION:
+            raise BackupStateError("Проверка записанного временного файла резервной копии не пройдена.")
+        os.replace(tmp, p)
+    except BackupStateError:
+        raise
+    except OSError as exc:
+        raise BackupStateError(f"Не удалось атомарно сохранить файл резервных копий: {exc}") from exc
 
 
 def _root_from_name(name: str) -> int:
@@ -1241,13 +1352,66 @@ def _root_from_name(name: str) -> int:
 def _capture_reg_entry(root_name: str, subkey: str, name: str) -> dict:
     root = _root_from_name(root_name)
     try:
-        with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ) as k:
+        key_handle = winreg.OpenKey(root, subkey, 0, winreg.KEY_READ)
+    except FileNotFoundError:
+        return {
+            "root": root_name,
+            "subkey": subkey,
+            "name": name,
+            "exists": False,
+            "key_existed": False,
+            "reg_type": None,
+            "value": None,
+        }
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 2:
+            return {
+                "root": root_name,
+                "subkey": subkey,
+                "name": name,
+                "exists": False,
+                "key_existed": False,
+                "reg_type": None,
+                "value": None,
+            }
+        raise RuntimeError(f"Нет доступа к разделу реестра {root_name}\\{subkey}: {exc}") from exc
+
+    with key_handle as k:
+        try:
             val, reg_type = winreg.QueryValueEx(k, name)
             if isinstance(val, bytes):
                 val = list(val)
-            return {"root": root_name, "subkey": subkey, "name": name, "exists": True, "reg_type": reg_type, "value": val}
-    except OSError:
-        return {"root": root_name, "subkey": subkey, "name": name, "exists": False, "reg_type": None, "value": None}
+            return {
+                "root": root_name,
+                "subkey": subkey,
+                "name": name,
+                "exists": True,
+                "key_existed": True,
+                "reg_type": reg_type,
+                "value": val,
+            }
+        except FileNotFoundError:
+            return {
+                "root": root_name,
+                "subkey": subkey,
+                "name": name,
+                "exists": False,
+                "key_existed": True,
+                "reg_type": None,
+                "value": None,
+            }
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 2:
+                return {
+                    "root": root_name,
+                    "subkey": subkey,
+                    "name": name,
+                    "exists": False,
+                    "key_existed": True,
+                    "reg_type": None,
+                    "value": None,
+                }
+            raise RuntimeError(f"Ошибка чтения параметра {root_name}\\{subkey}\\{name}: {exc}") from exc
 
 
 def _restore_reg_entry(entry: dict) -> str | None:
@@ -1264,6 +1428,14 @@ def _restore_reg_entry(entry: dict) -> str | None:
             except OSError as exc:
                 if getattr(exc, "winerror", None) != 2:
                     return f"Реестр {entry['root']}\\{subkey}\\{name}: {exc}"
+            if entry.get("key_existed") is False:
+                try:
+                    with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ) as k:
+                        sub_cnt, val_cnt, _ = winreg.QueryInfoKey(k)
+                    if sub_cnt == 0 and val_cnt == 0:
+                        winreg.DeleteKey(root, subkey)
+                except OSError:
+                    pass
             return None
         val = entry["value"]
         reg_type = entry["reg_type"]
@@ -1277,9 +1449,18 @@ def _restore_reg_entry(entry: dict) -> str | None:
 
 
 def _capture_service_entry(svc_name: str) -> dict:
-    start_val = _reg_read(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Services\{svc_name}", "Start", None)
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Services\{svc_name}", 0, winreg.KEY_READ
+        ) as k:
+            start_val, _ = winreg.QueryValueEx(k, "Start")
+    except OSError as exc:
+        raise RuntimeError(f"Не удалось прочитать тип запуска службы {svc_name}: {exc}") from exc
+
     state = _get_service_state(svc_name)
-    return {"name": svc_name, "start_type": start_val, "running": state == "running"}
+    if state in {"error", "pending"}:
+        raise RuntimeError(f"Не удалось достоверно определить состояние службы {svc_name} (статус: {state}).")
+    return {"name": svc_name, "start_type": int(start_val), "running": state == "running"}
 
 
 def _restore_service_entry(entry: dict) -> str | None:
@@ -1297,16 +1478,22 @@ def _restore_service_entry(entry: dict) -> str | None:
             code, out = _run_cmd(["sc", "config", svc, "start=", mode])
             if code != 0:
                 errors.append(f"sc config {svc}: {out[:100]}")
-    if entry.get("running"):
-        if _get_service_state(svc) != "running":
+    want_running = bool(entry.get("running"))
+    cur_state = _get_service_state(svc)
+    if want_running:
+        if cur_state != "running":
             code, out = _run_cmd(["sc", "start", svc])
             if code != 0:
                 errors.append(f"sc start {svc}: {out[:100]}")
+            elif _get_service_state(svc) != "running":
+                errors.append(f"Служба {svc} не перешла в состояние running после запуска.")
     else:
-        if _get_service_state(svc) == "running":
+        if cur_state == "running":
             code, out = _run_cmd(["sc", "stop", svc])
-            if code != 0:
+            if code != 0 and "1062" not in out:
                 errors.append(f"sc stop {svc}: {out[:100]}")
+            elif _get_service_state(svc) == "running":
+                errors.append(f"Служба {svc} осталась запущенной после остановки.")
     return "; ".join(errors) if errors else None
 
 
@@ -1381,119 +1568,124 @@ def apply_security_tweak(key: str, enable: bool) -> str:
     if key not in {"defender_off", "firewall_off", "uac_off", "telemetry_full_off", "updates_full_off", "bloat_components_off"}:
         return "Неизвестная настройка."
 
-    state = _load_tweaks_state()
-
-    if not enable:
-        snap = state.get(key)
-        if not snap:
-            return "Откат невозможен: резервная копия исходного состояния не найдена."
-        errors = _restore_security_snapshot(key, snap)
-        if errors:
-            return f"Откат выполнен с ошибками (резервная копия сохранена): {'; '.join(errors[:5])}"
-        del state[key]
-        _save_tweaks_state(state)
-        reboot_note = " (потребуется перезагрузка)" if key in {"defender_off", "uac_off"} else ""
-        return f"Исходное состояние полностью восстановлено{reboot_note}."
-
-    if key not in state:
+    with _STATE_LOCK:
         try:
-            state[key] = _capture_security_snapshot(key)
-            _save_tweaks_state(state)
-        except Exception as exc:
-            return f"Ошибка создания резервной копии до применения: {exc}"
+            state = _load_tweaks_state()
+        except BackupStateError as exc:
+            return str(exc)
 
-    snap = state[key]
-    try:
-        if key == "defender_off":
-            pol = r"SOFTWARE\Policies\Microsoft\Windows Defender"
-            rtp = pol + r"\Real-Time Protection"
-            spynet = pol + r"\Spynet"
-            mpeng = pol + r"\MpEngine"
-            tp_note = ""
-            if _is_tamper_protection_on():
-                tp_note = (
-                    " ВНИМАНИЕ: включена Tamper Protection — отключите её вручную в "
-                    "«Безопасность Windows -> Защита от вирусов -> Управление настройками», иначе Windows вернёт защиту."
+        if not enable:
+            snap = state.get(key)
+            if not snap:
+                return "Откат невозможен: резервная копия исходного состояния не найдена."
+            errors = _restore_security_snapshot(key, snap)
+            if errors:
+                return f"Откат выполнен с ошибками (резервная копия сохранена): {'; '.join(errors[:5])}"
+            del state[key]
+            try:
+                _save_tweaks_state(state)
+            except BackupStateError as exc:
+                return f"Настройка восстановлена, но ошибка обновления файла бэкапа: {exc}"
+            reboot_note = " (потребуется перезагрузка)" if key in {"defender_off", "uac_off"} else ""
+            return f"Исходное состояние полностью восстановлено{reboot_note}."
+
+        if key not in state:
+            try:
+                state[key] = _capture_security_snapshot(key)
+                _save_tweaks_state(state)
+            except Exception as exc:
+                return f"Ошибка создания резервной копии до применения: {exc}"
+
+        snap = state[key]
+        try:
+            if key == "defender_off":
+                pol = r"SOFTWARE\Policies\Microsoft\Windows Defender"
+                rtp = pol + r"\Real-Time Protection"
+                spynet = pol + r"\Spynet"
+                mpeng = pol + r"\MpEngine"
+                tp_note = ""
+                if _is_tamper_protection_on():
+                    tp_note = (
+                        " ВНИМАНИЕ: включена Tamper Protection — отключите её вручную в "
+                        "«Безопасность Windows -> Защита от вирусов -> Управление настройками», иначе Windows вернёт защиту."
+                    )
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, pol, "DisableAntiSpyware", 1)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, pol, "DisableAntiVirus", 1)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, rtp, "DisableRealtimeMonitoring", 1)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, rtp, "DisableBehaviorMonitoring", 1)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, rtp, "DisableOnAccessProtection", 1)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, rtp, "DisableScanOnRealtimeEnable", 1)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, spynet, "SpynetReporting", 0)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, spynet, "SubmitSamplesConsent", 2)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, mpeng, "MpEnablePus", 0)
+                mp_code, mp_out = _run_cmd(
+                    ["powershell", "-NoProfile", "-Command", "Set-MpPreference -DisableRealtimeMonitoring $true"]
                 )
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, pol, "DisableAntiSpyware", 1)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, pol, "DisableAntiVirus", 1)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, rtp, "DisableRealtimeMonitoring", 1)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, rtp, "DisableBehaviorMonitoring", 1)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, rtp, "DisableOnAccessProtection", 1)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, rtp, "DisableScanOnRealtimeEnable", 1)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, spynet, "SpynetReporting", 0)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, spynet, "SubmitSamplesConsent", 2)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, mpeng, "MpEnablePus", 0)
-            _run_cmd(["powershell", "-NoProfile", "-Command", "Set-MpPreference -DisableRealtimeMonitoring $true"])
-            return f"Политики отключения Defender применены (потребуется перезагрузка).{tp_note}"
+                if mp_code != 0 and not tp_note:
+                    raise RuntimeError(f"Set-MpPreference: {mp_out[:120]}")
+                return f"Политики отключения Defender применены (потребуется перезагрузка).{tp_note}"
 
-        if key == "firewall_off":
-            code, out = _run_cmd(["netsh", "advfirewall", "set", "allprofiles", "state", "off"])
-            if code != 0:
-                raise RuntimeError(f"netsh код {code}: {out[:160]}")
-            return "Брандмауэр Windows отключён (исходные состояния профилей сохранены)."
-
-        if key == "uac_off":
-            uac_sys = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "EnableLUA", 0)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "ConsentPromptBehaviorAdmin", 0)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "PromptOnSecureDesktop", 0)
-            return "UAC отключён (потребуется перезагрузка; исходные настройки сохранены)."
-
-        if key == "telemetry_full_off":
-            dc = r"SOFTWARE\Policies\Microsoft\Windows\DataCollection"
-            adv = r"SOFTWARE\Microsoft\Windows\CurrentVersion\AdvertisingInfo"
-            priv = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Privacy"
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, dc, "AllowTelemetry", 0)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, dc, "DoNotShowFeedbackNotifications", 1)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, dc, "DisableOneSettingsDownloads", 1)
-            _reg_write_dword(winreg.HKEY_CURRENT_USER, adv, "Enabled", 0)
-            _reg_write_dword(winreg.HKEY_CURRENT_USER, priv, "TailoredExperiencesWithDiagnosticDataEnabled", 0)
-            for svc in ("DiagTrack", "dmwappushservice"):
-                _run_cmd(["sc", "stop", svc])
-                code, out = _run_cmd(["sc", "config", svc, "start=", "disabled"])
+            if key == "firewall_off":
+                code, out = _run_cmd(["netsh", "advfirewall", "set", "allprofiles", "state", "off"])
                 if code != 0:
-                    raise RuntimeError(f"sc config {svc}: {out[:120]}")
-            return "Вся телеметрия отключена (исходные состояния служб и реестра сохранены)."
+                    raise RuntimeError(f"netsh код {code}: {out[:160]}")
+                return "Брандмауэр Windows отключён (исходные состояния профилей сохранены)."
 
-        if key == "updates_full_off":
-            wu_pol = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU"
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, wu_pol, "NoAutoUpdate", 1)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, wu_pol, "AUOptions", 1)
-            for svc in ("wuauserv", "UsoSvc"):
-                _run_cmd(["sc", "stop", svc])
-                code, out = _run_cmd(["sc", "config", svc, "start=", "disabled"])
-                if code != 0:
-                    raise RuntimeError(f"sc config {svc}: {out[:120]}")
-            return "Обновления Windows полностью отключены (исходные параметры сохранены)."
+            if key == "uac_off":
+                uac_sys = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "EnableLUA", 0)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "ConsentPromptBehaviorAdmin", 0)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, uac_sys, "PromptOnSecureDesktop", 0)
+                return "UAC отключён (потребуется перезагрузка; исходные настройки сохранены)."
 
-        if key == "bloat_components_off":
-            cop = r"Software\Policies\Microsoft\Windows\WindowsCopilot"
-            cloud = r"SOFTWARE\Policies\Microsoft\Windows\CloudContent"
-            search_pol = r"SOFTWARE\Policies\Microsoft\Windows\Windows Search"
-            feeds = r"SOFTWARE\Policies\Microsoft\Windows\Windows Feeds"
-            cdm = r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
-            _reg_write_dword(winreg.HKEY_CURRENT_USER, cop, "TurnOffWindowsCopilot", 1)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, cop, "TurnOffWindowsCopilot", 1)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, search_pol, "AllowCortana", 0)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, feeds, "EnableFeeds", 0)
-            _reg_write_dword(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarDa", 0)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, cloud, "DisableWindowsConsumerFeatures", 1)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, cloud, "DisableSoftLanding", 1)
-            for val_name in (
-                "SubscribedContent-338388Enabled",
-                "SubscribedContent-338389Enabled",
-                "SubscribedContent-353694Enabled",
-                "SubscribedContent-353696Enabled",
-                "SystemPaneSuggestionsEnabled",
-                "SilentInstalledAppsEnabled",
-            ):
-                _reg_write_dword(winreg.HKEY_CURRENT_USER, cdm, val_name, 0)
-            return "Copilot, Cortana, виджеты и реклама отключены (исходные параметры сохранены)."
-    except Exception as exc:
-        rb_errors = _restore_security_snapshot(key, snap)
-        if rb_errors:
-            return f"Ошибка применения ({exc}); частичный откат также с ошибками: {'; '.join(rb_errors[:3])}"
-        return f"Ошибка применения ({exc}); выполнен автооткат к исходному состоянию."
+            if key == "telemetry_full_off":
+                dc = r"SOFTWARE\Policies\Microsoft\Windows\DataCollection"
+                adv = r"SOFTWARE\Microsoft\Windows\CurrentVersion\AdvertisingInfo"
+                priv = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Privacy"
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, dc, "AllowTelemetry", 0)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, dc, "DoNotShowFeedbackNotifications", 1)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, dc, "DisableOneSettingsDownloads", 1)
+                _reg_write_dword(winreg.HKEY_CURRENT_USER, adv, "Enabled", 0)
+                _reg_write_dword(winreg.HKEY_CURRENT_USER, priv, "TailoredExperiencesWithDiagnosticDataEnabled", 0)
+                for svc in ("DiagTrack", "dmwappushservice"):
+                    _stop_and_disable_service(svc)
+                return "Вся телеметрия отключена (исходные состояния служб и реестра сохранены)."
+
+            if key == "updates_full_off":
+                wu_pol = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU"
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, wu_pol, "NoAutoUpdate", 1)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, wu_pol, "AUOptions", 1)
+                for svc in ("wuauserv", "UsoSvc"):
+                    _stop_and_disable_service(svc)
+                return "Обновления Windows полностью отключены (исходные параметры сохранены)."
+
+            if key == "bloat_components_off":
+                cop = r"Software\Policies\Microsoft\Windows\WindowsCopilot"
+                cloud = r"SOFTWARE\Policies\Microsoft\Windows\CloudContent"
+                search_pol = r"SOFTWARE\Policies\Microsoft\Windows\Windows Search"
+                feeds = r"SOFTWARE\Policies\Microsoft\Windows\Windows Feeds"
+                cdm = r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
+                _reg_write_dword(winreg.HKEY_CURRENT_USER, cop, "TurnOffWindowsCopilot", 1)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, cop, "TurnOffWindowsCopilot", 1)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, search_pol, "AllowCortana", 0)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, feeds, "EnableFeeds", 0)
+                _reg_write_dword(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarDa", 0)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, cloud, "DisableWindowsConsumerFeatures", 1)
+                _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, cloud, "DisableSoftLanding", 1)
+                for val_name in (
+                    "SubscribedContent-338388Enabled",
+                    "SubscribedContent-338389Enabled",
+                    "SubscribedContent-353694Enabled",
+                    "SubscribedContent-353696Enabled",
+                    "SystemPaneSuggestionsEnabled",
+                    "SilentInstalledAppsEnabled",
+                ):
+                    _reg_write_dword(winreg.HKEY_CURRENT_USER, cdm, val_name, 0)
+                return "Copilot, Cortana, виджеты и реклама отключены (исходные параметры сохранены)."
+        except Exception as exc:
+            rb_errors = _restore_security_snapshot(key, snap)
+            if rb_errors:
+                return f"Ошибка применения ({exc}); частичный откат также с ошибками: {'; '.join(rb_errors[:3])}"
+            return f"Ошибка применения ({exc}); выполнен автооткат к исходному состоянию."
 
     return "Неизвестная настройка."

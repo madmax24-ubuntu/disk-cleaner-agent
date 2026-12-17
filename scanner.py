@@ -8,11 +8,47 @@ from pathlib import Path
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 FILE_ATTRIBUTE_SPARSE_FILE = 0x0200
 INVALID_FILE_SIZE = 0xFFFFFFFF
+INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+FILE_READ_ATTRIBUTES = 0x0080
+FILE_SHARE_ALL = 0x00000007
+OPEN_EXISTING = 3
+FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+
+
+class BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", wintypes.DWORD),
+        ("ftCreationTime", wintypes.FILETIME),
+        ("ftLastAccessTime", wintypes.FILETIME),
+        ("ftLastWriteTime", wintypes.FILETIME),
+        ("dwVolumeSerialNumber", wintypes.DWORD),
+        ("nFileSizeHigh", wintypes.DWORD),
+        ("nFileSizeLow", wintypes.DWORD),
+        ("nNumberOfLinks", wintypes.DWORD),
+        ("nFileIndexHigh", wintypes.DWORD),
+        ("nFileIndexLow", wintypes.DWORD),
+    ]
+
 
 if os.name == "nt":
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _kernel32.GetCompressedFileSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
     _kernel32.GetCompressedFileSizeW.restype = wintypes.DWORD
+    _kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
+    _kernel32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(BY_HANDLE_FILE_INFORMATION)]
+    _kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
 else:
     _kernel32 = None
 
@@ -24,6 +60,7 @@ class ScanItem:
     kind: str
     label: str = ""
     details: str = ""
+    file_id: str = ""
 
 
 @dataclass
@@ -58,6 +95,34 @@ def is_reparse_point(entry: os.DirEntry) -> bool:
         return bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT) or entry.is_symlink()
     except OSError:
         return True
+
+
+def get_file_identity(path: str) -> str:
+    if os.name != "nt" or _kernel32 is None:
+        try:
+            st = os.lstat(path)
+            return f"{st.st_dev}:{st.st_ino}"
+        except OSError:
+            return ""
+    handle = _kernel32.CreateFileW(
+        path,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_ALL,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE or handle is None:
+        return ""
+    try:
+        info = BY_HANDLE_FILE_INFORMATION()
+        if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            return ""
+        file_index = (int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow)
+        return f"{int(info.dwVolumeSerialNumber)}:{file_index}"
+    finally:
+        _kernel32.CloseHandle(handle)
 
 
 def get_allocated_size(path: str, fallback_size: int) -> int:
@@ -138,7 +203,7 @@ def dir_size_and_scan(
                             local_files_sum += sz
                             if sz >= min_file_bytes:
                                 large_files.append(
-                                    ScanItem(path=entry.path, size_bytes=sz, kind="file")
+                                    ScanItem(path=entry.path, size_bytes=sz, kind="file", file_id=get_file_identity(entry.path))
                                 )
                         elif entry.is_dir(follow_symlinks=False):
                             if is_reparse_point(entry):
@@ -152,7 +217,13 @@ def dir_size_and_scan(
                                 local_files_sum += sub_sz
                                 if sub_sz >= 200 * 1024 * 1024:
                                     dev_artifacts.append(
-                                        ScanItem(path=entry.path, size_bytes=sub_sz, kind="dir", label=entry.name)
+                                        ScanItem(
+                                            path=entry.path,
+                                            size_bytes=sub_sz,
+                                            kind="dir",
+                                            label=entry.name,
+                                            file_id=get_file_identity(entry.path),
+                                        )
                                     )
                             else:
                                 stack.append((entry.path, False))
@@ -229,7 +300,9 @@ def scan_drive(
                         if entry.name.lower().endswith(".vhdx") or (attrs & FILE_ATTRIBUTE_SPARSE_FILE):
                             sz = get_allocated_size(entry.path, sz)
                         if sz >= min_file_bytes:
-                            large_files.append(ScanItem(path=entry.path, size_bytes=sz, kind="file"))
+                            large_files.append(
+                                ScanItem(path=entry.path, size_bytes=sz, kind="file", file_id=get_file_identity(entry.path))
+                            )
                     elif entry.is_dir(follow_symlinks=False):
                         if is_reparse_point(entry):
                             skipped_dirs.append((entry.path, "reparse point / symlink"))
@@ -281,7 +354,7 @@ def scan_drive(
             sz = dir_size_and_scan(p, 10**15, [], None, False, dir_cache, skipped_dirs)
             if sz >= 50 * 1024 * 1024:
                 result.known_targets.append(
-                    ScanItem(path=p, size_bytes=sz, kind="dir", label=tag)
+                    ScanItem(path=p, size_bytes=sz, kind="dir", label=tag, file_id=get_file_identity(p))
                 )
 
     rb_key = os.path.normpath(f"{drive}$Recycle.Bin").lower()
@@ -413,7 +486,13 @@ def find_duplicates(
                 if len(full_entries) > 1:
                     groups.append(
                         [
-                            ScanItem(path=p, size_bytes=sz, kind="file", details=f"{mtime:.0f}")
+                            ScanItem(
+                                path=p,
+                                size_bytes=sz,
+                                kind="file",
+                                details=f"{mtime:.0f}",
+                                file_id=get_file_identity(p),
+                            )
                             for p, mtime in sorted(full_entries, key=lambda x: x[1])
                         ]
                     )

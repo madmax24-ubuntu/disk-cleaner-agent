@@ -8,6 +8,7 @@ import stat
 import subprocess
 
 from classifier import KEEP, SAFE
+from scanner import get_file_identity
 
 FO_DELETE = 3
 FOF_SILENT = 0x0004
@@ -172,6 +173,7 @@ def delete_path(
     permanent: bool = False,
     allow_dir_delete: bool = False,
     expected_kind: str | None = None,
+    expected_file_id: str | None = None,
 ) -> DeleteResult:
     norm = os.path.normpath(path)
     if safety == KEEP:
@@ -209,6 +211,15 @@ def delete_path(
 
     if is_reparse_point_path(norm):
         return DeleteResult(path=norm, status="blocked", error="Удаление символических ссылок/junction запрещено.")
+
+    if expected_file_id:
+        current_id = get_file_identity(norm)
+        if not current_id or current_id != expected_file_id:
+            return DeleteResult(
+                path=norm,
+                status="blocked",
+                error="Идентификатор объекта изменился после сканирования (возможна подмена объекта).",
+            )
 
     if _is_temp_dir(norm) and os.path.isdir(norm):
         return _clear_temp_contents(norm, permanent=permanent)

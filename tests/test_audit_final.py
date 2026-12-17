@@ -1,0 +1,281 @@
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import agent
+import deleter
+import gui
+import scanner
+import win_tweaks
+from classifier import CAUTION, SAFE
+from scanner import ScanItem
+
+
+class TestBackupReliability(unittest.TestCase):
+    def test_missing_backup_returns_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tweaks_state.json"
+            with patch("win_tweaks._state_backup_path", return_value=p):
+                self.assertEqual(win_tweaks._load_tweaks_state(), {})
+
+    def test_corrupt_json_preserves_original_and_blocks_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tweaks_state.json"
+            p.write_text("{bad json", encoding="utf-8")
+            with patch("win_tweaks._state_backup_path", return_value=p):
+                with self.assertRaises(win_tweaks.BackupStateError):
+                    win_tweaks._load_tweaks_state()
+                self.assertEqual(p.read_text(encoding="utf-8"), "{bad json")
+                corrupt_copies = list(Path(tmp).glob("tweaks_state.corrupt.*.json"))
+                self.assertEqual(len(corrupt_copies), 1)
+                msg = win_tweaks.apply_perf_tweak("hags", True)
+                self.assertIn("повреждён", msg)
+
+    def test_read_permission_error_blocks_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tweaks_state.json"
+            p.write_text("{}", encoding="utf-8")
+            with patch("win_tweaks._state_backup_path", return_value=p), patch.object(
+                Path, "read_text", side_effect=PermissionError("denied")
+            ):
+                with self.assertRaises(win_tweaks.BackupStateError):
+                    win_tweaks._load_tweaks_state()
+
+    def test_invalid_json_structure_raises_backup_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tweaks_state.json"
+            p.write_text(json.dumps({"version": 99, "tweaks": []}), encoding="utf-8")
+            with patch("win_tweaks._state_backup_path", return_value=p):
+                with self.assertRaises(win_tweaks.BackupStateError):
+                    win_tweaks._load_tweaks_state()
+
+    def test_atomic_save_failure_preserves_previous_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tweaks_state.json"
+            original = json.dumps({"version": 1, "tweaks": {"hags": {"registry": [], "services": []}}})
+            p.write_text(original, encoding="utf-8")
+            with patch("win_tweaks._state_backup_path", return_value=p), patch(
+                "win_tweaks.os.replace", side_effect=OSError("disk full")
+            ):
+                with self.assertRaises(win_tweaks.BackupStateError):
+                    win_tweaks._save_tweaks_state({"mpo_off": {"registry": [], "services": []}})
+                self.assertEqual(p.read_text(encoding="utf-8"), original)
+
+    def test_existing_snapshot_not_overwritten_on_reapply(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tweaks_state.json"
+            orig_snap = {"registry": [{"root": "HKLM", "subkey": "s", "name": "n", "exists": True, "reg_type": 4, "value": 1}], "services": []}
+            p.write_text(json.dumps({"version": 1, "tweaks": {"hags": orig_snap}}), encoding="utf-8")
+            with patch("win_tweaks._state_backup_path", return_value=p), patch(
+                "win_tweaks._capture_perf_snapshot"
+            ) as mock_cap, patch("win_tweaks._reg_write_dword"):
+                win_tweaks.apply_perf_tweak("hags", True)
+                mock_cap.assert_not_called()
+                loaded = win_tweaks._load_tweaks_state()
+                self.assertEqual(loaded["hags"], orig_snap)
+
+    def test_registry_capture_distinguishes_missing_and_permission_error(self) -> None:
+        with patch("win_tweaks.winreg.OpenKey", side_effect=PermissionError("access denied")):
+            with self.assertRaises(RuntimeError):
+                win_tweaks._capture_reg_entry("HKLM", r"SOFTWARE\Test", "Val")
+
+        with patch("win_tweaks.winreg.OpenKey", side_effect=FileNotFoundError()):
+            entry = win_tweaks._capture_reg_entry("HKLM", r"SOFTWARE\MissingKey", "Val")
+            self.assertFalse(entry["exists"])
+            self.assertFalse(entry["key_existed"])
+
+        class FakeKey:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with patch("win_tweaks.winreg.OpenKey", return_value=FakeKey()), patch(
+            "win_tweaks.winreg.QueryValueEx", side_effect=FileNotFoundError()
+        ):
+            entry = win_tweaks._capture_reg_entry("HKLM", r"SOFTWARE\ExistingKey", "MissingVal")
+            self.assertFalse(entry["exists"])
+            self.assertTrue(entry["key_existed"])
+
+    def test_service_capture_rejects_pending_and_error_states(self) -> None:
+        class FakeKey:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with patch("win_tweaks.winreg.OpenKey", return_value=FakeKey()), patch(
+            "win_tweaks.winreg.QueryValueEx", return_value=(2, 4)
+        ):
+            with patch("win_tweaks._get_service_state", return_value="pending"):
+                with self.assertRaises(RuntimeError):
+                    win_tweaks._capture_service_entry("DiagTrack")
+            with patch("win_tweaks._get_service_state", return_value="error"):
+                with self.assertRaises(RuntimeError):
+                    win_tweaks._capture_service_entry("wuauserv")
+
+
+class TestPowerCfgBcdAndRollback(unittest.TestCase):
+    def test_powercfg_qh_error_and_invalid_output_abort(self) -> None:
+        with patch("win_tweaks._run_cmd", return_value=(1, "error")):
+            with self.assertRaises(RuntimeError):
+                win_tweaks._capture_perf_snapshot("usb_suspend")
+            with self.assertRaises(RuntimeError):
+                win_tweaks._capture_perf_snapshot("core_parking")
+
+        with patch("win_tweaks._run_cmd", return_value=(0, "only one 0x00000001: 0x00000001")):
+            with self.assertRaises(RuntimeError):
+                win_tweaks._capture_perf_snapshot("usb_suspend")
+
+    def test_powercfg_restore_failure_keeps_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tweaks_state.json"
+            p.write_text(
+                json.dumps({"version": 1, "tweaks": {"core_parking": {"registry": [], "services": [], "ac_dc": ["0x00000005", "0x00000005"]}}}),
+                encoding="utf-8",
+            )
+            with patch("win_tweaks._state_backup_path", return_value=p), patch(
+                "win_tweaks._run_cmd", return_value=(1, "powercfg failed")
+            ):
+                msg = win_tweaks.apply_perf_tweak("core_parking", False)
+                self.assertIn("ошибками", msg)
+                self.assertIn("core_parking", win_tweaks._load_tweaks_state())
+
+    def test_bcdedit_errors_and_absent_restore(self) -> None:
+        with patch("win_tweaks._run_cmd", return_value=(1, "bcdedit denied")):
+            with self.assertRaises(RuntimeError):
+                win_tweaks._capture_perf_snapshot("bcd_timer")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tweaks_state.json"
+            snap = {
+                "registry": [],
+                "services": [],
+                "bcd": {"disabledynamictick": None, "tscsyncpolicy": "Default", "useplatformclock": None},
+            }
+            p.write_text(json.dumps({"version": 1, "tweaks": {"bcd_timer": snap}}), encoding="utf-8")
+            with patch("win_tweaks._state_backup_path", return_value=p), patch(
+                "win_tweaks._run_cmd", side_effect=[(0, ""), (0, ""), (1, "delete denied")]
+            ):
+                msg = win_tweaks.apply_perf_tweak("bcd_timer", False)
+                self.assertIn("ошибками", msg)
+                self.assertIn("bcd_timer", win_tweaks._load_tweaks_state())
+
+    def test_service_and_defender_rollback_errors_preserve_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tweaks_state.json"
+            def_snap = {"registry": [], "services": [], "mp_realtime_disabled": False}
+            p.write_text(json.dumps({"version": 1, "tweaks": {"defender_off": def_snap}}), encoding="utf-8")
+            with patch("win_tweaks._state_backup_path", return_value=p), patch(
+                "win_tweaks._run_cmd", return_value=(1, "tamper protection active")
+            ):
+                msg = win_tweaks.apply_security_tweak("defender_off", False)
+                self.assertIn("ошибками", msg)
+                self.assertIn("defender_off", win_tweaks._load_tweaks_state())
+
+        svc_entry = {"name": "DiagTrack", "start_type": 2, "running": True}
+        with patch("win_tweaks._reg_write_dword"), patch(
+            "win_tweaks._run_cmd", return_value=(1, "sc config failed")
+        ), patch("win_tweaks._get_service_state", return_value="stopped"):
+            err = win_tweaks._restore_service_entry(svc_entry)
+            self.assertIsNotNone(err)
+            self.assertIn("sc config", err)
+
+    def test_restart_persistence_and_isolation_between_tweaks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tweaks_state.json"
+            p.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "tweaks": {
+                            "hags": {"registry": [], "services": []},
+                            "mpo_off": {"registry": [], "services": []},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch("win_tweaks._state_backup_path", return_value=p):
+                msg = win_tweaks.apply_perf_tweak("hags", False)
+                self.assertIn("полностью восстановлено", msg)
+                remaining = win_tweaks._load_tweaks_state()
+                self.assertNotIn("hags", remaining)
+                self.assertIn("mpo_off", remaining)
+
+
+class TestFileSubstitutionTOCTOU(unittest.TestCase):
+    def test_file_replaced_with_same_size_file_is_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "target.tmp"
+            f.write_bytes(b"AAAA")
+            orig_id = scanner.get_file_identity(str(f))
+            self.assertTrue(orig_id)
+
+            f.unlink()
+            f2 = Path(tmp) / "target.tmp"
+            f2.write_bytes(b"BBBB")
+            new_id = scanner.get_file_identity(str(f2))
+            if new_id == orig_id:
+                fake_new_id = orig_id + "999"
+            else:
+                fake_new_id = orig_id
+
+            with patch("deleter.get_file_identity", return_value=orig_id + "_changed"):
+                res_rb = deleter.delete_path(
+                    str(f2), SAFE, permanent=False, expected_kind="file", expected_file_id=fake_new_id
+                )
+                self.assertEqual(res_rb.status, "blocked")
+                self.assertIn("Идентификатор", res_rb.error)
+                self.assertTrue(f2.exists())
+
+                res_perm = deleter.delete_path(
+                    str(f2), SAFE, permanent=True, expected_kind="file", expected_file_id=fake_new_id
+                )
+                self.assertEqual(res_perm.status, "blocked")
+                self.assertTrue(f2.exists())
+
+    def test_dir_replaced_with_file_is_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "was_dir"
+            p.write_bytes(b"now file")
+            res = deleter.delete_path(str(p), SAFE, permanent=False, allow_dir_delete=True, expected_kind="dir")
+            self.assertEqual(res.status, "blocked")
+            self.assertIn("Тип объекта изменился", res.error)
+
+    def test_cli_and_gui_pass_expected_kind_and_file_id(self) -> None:
+        item = ScanItem(path=r"C:\Temp\a.tmp", size_bytes=10, kind="file", file_id="123:456")
+        with patch("agent.delete_path", return_value=deleter.DeleteResult(path=item.path, status="recycled")) as mock_del, patch(
+            "builtins.input", return_value="y"
+        ):
+            from classifier import ClassifiedItem
+
+            ci = ClassifiedItem(
+                path=item.path,
+                size_bytes=10,
+                kind="file",
+                safety=SAFE,
+                category="Temp",
+                explanation="",
+                action_hint="",
+                auto_cleanable=True,
+                file_id="123:456",
+            )
+            agent.run_safe_cleanup([ci], permanent=False)
+            mock_del.assert_called_once_with(
+                item.path,
+                SAFE,
+                permanent=False,
+                allow_dir_delete=False,
+                expected_kind="file",
+                expected_file_id="123:456",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

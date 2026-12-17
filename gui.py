@@ -410,6 +410,7 @@ class DiskCleanerApp(tk.Tk):
                     permanent=permanent,
                     allow_dir_delete=(item.kind == "dir"),
                     expected_kind=item.kind,
+                    expected_file_id=item.file_id or None,
                 )
                 if res.status in {"recycled", "deleted"}:
                     removed_paths.add(item.path)
@@ -616,7 +617,14 @@ class DiskCleanerApp(tk.Tk):
         def worker() -> None:
             results: list[str] = []
             for item in sel:
-                res = delete_path(item.path, CAUTION, permanent=False, allow_dir_delete=False, expected_kind="file")
+                res = delete_path(
+                    item.path,
+                    CAUTION,
+                    permanent=False,
+                    allow_dir_delete=False,
+                    expected_kind="file",
+                    expected_file_id=item.file_id or None,
+                )
                 if res.status == "recycled":
                     results.append(f"OK (в Корзину): {item.path}")
                 else:
@@ -842,11 +850,14 @@ class DiskCleanerApp(tk.Tk):
             return
         has_sec = any(t.key in self.sec_keys for t in selected)
         if has_sec:
-            act = "применить" if enable else "откатить"
-            if not messagebox.askyesno(
-                "Подтверждение системных изменений",
-                f"Выбраны системные параметры (Defender/Брандмауэр/UAC/Обновления/Телеметрия).\nТочно {act} выбранное ({len(selected)})?",
-            ):
+            act = "ПРИМЕНИТЬ" if enable else "ОТКАТИТЬ"
+            reboot_keys = {"defender_off", "uac_off", "mpo_off", "hags", "bcd_timer", "pwr_throt_off", "vbs_off"}
+            lines = [f"Вы собираетесь {act} следующие параметры ({len(selected)}):"]
+            for t in selected:
+                rb_note = " [требуется перезагрузка]" if t.key in reboot_keys else ""
+                lines.append(f"\n• {t.title}{rb_note}\n  {t.description}")
+            lines.append("\nПеред изменением будет создан снимок исходного состояния для точного отката. Продолжить?")
+            if not messagebox.askyesno("Подтверждение системных изменений", "\n".join(lines)):
                 return
 
         self._set_busy(True)
