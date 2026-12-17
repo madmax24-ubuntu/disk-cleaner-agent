@@ -16,8 +16,44 @@ FOF_NOCONFIRMATION = 0x0010
 FOF_ALLOWUNDO = 0x0040
 FOF_NOERRORUI = 0x0400
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+FILE_ATTRIBUTE_DIRECTORY = 0x0010
+DELETE_ACCESS = 0x00010000
+FILE_READ_ATTRIBUTES = 0x0080
+FILE_SHARE_ALL = 0x00000007
+OPEN_EXISTING = 3
+FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+FILE_DISPOSITION_INFO = 4
+INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class _FILE_DISPOSITION_INFO(ctypes.Structure):
+    _fields_ = [("DeleteFile", wintypes.BOOL)]
+
+
+if os.name == "nt":
+    from scanner import BY_HANDLE_FILE_INFORMATION
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    _k32.CreateFileW.restype = wintypes.HANDLE
+    _k32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(BY_HANDLE_FILE_INFORMATION)]
+    _k32.GetFileInformationByHandle.restype = wintypes.BOOL
+    _k32.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    _k32.SetFileInformationByHandle.restype = wintypes.BOOL
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _k32.CloseHandle.restype = wintypes.BOOL
+else:
+    _k32 = None
 
 
 class SHFILEOPSTRUCTW(ctypes.Structure):
@@ -167,6 +203,60 @@ def _clear_temp_contents(path: str, permanent: bool) -> DeleteResult:
     return DeleteResult(path=path, status=status, deleted_count=deleted, skipped_count=skipped, error=last_err)
 
 
+def _delete_file_by_handle(norm: str, expected_file_id: str | None) -> None:
+    if os.name != "nt" or _k32 is None:
+        os.remove(norm)
+        return
+    handle = _k32.CreateFileW(
+        norm,
+        DELETE_ACCESS | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_ALL,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE or handle is None:
+        err = ctypes.get_last_error()
+        if err == 5:
+            try:
+                os.chmod(norm, stat.S_IWRITE)
+            except OSError:
+                pass
+            handle = _k32.CreateFileW(
+                norm,
+                DELETE_ACCESS | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_ALL,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        if handle == INVALID_HANDLE_VALUE or handle is None:
+            raise OSError(f"Не удалось открыть дескриптор файла (WinError {ctypes.get_last_error()})")
+
+    try:
+        info = BY_HANDLE_FILE_INFORMATION()
+        if not _k32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise OSError(f"GetFileInformationByHandle failed ({ctypes.get_last_error()})")
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+            raise OSError("Объект является символической ссылкой / reparse point")
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
+            raise OSError("Ожидался файл, но дескриптор указывает на каталог")
+        if expected_file_id:
+            fid = (int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow)
+            actual_id = f"{int(info.dwVolumeSerialNumber)}:{fid}"
+            if actual_id != expected_file_id:
+                raise OSError("Идентификатор файла изменился непосредственно перед удалением")
+        disp = _FILE_DISPOSITION_INFO(DeleteFile=True)
+        if not _k32.SetFileInformationByHandle(
+            handle, FILE_DISPOSITION_INFO, ctypes.byref(disp), ctypes.sizeof(disp)
+        ):
+            raise OSError(f"SetFileInformationByHandle failed ({ctypes.get_last_error()})")
+    finally:
+        _k32.CloseHandle(handle)
+
+
 def delete_path(
     path: str,
     safety: str,
@@ -174,6 +264,7 @@ def delete_path(
     allow_dir_delete: bool = False,
     expected_kind: str | None = None,
     expected_file_id: str | None = None,
+    require_file_id: bool = False,
 ) -> DeleteResult:
     norm = os.path.normpath(path)
     if safety == KEEP:
@@ -212,6 +303,13 @@ def delete_path(
     if is_reparse_point_path(norm):
         return DeleteResult(path=norm, status="blocked", error="Удаление символических ссылок/junction запрещено.")
 
+    if require_file_id and not expected_file_id:
+        return DeleteResult(
+            path=norm,
+            status="blocked",
+            error="Идентификатор объекта отсутствует: проверка подмены невозможна.",
+        )
+
     if expected_file_id:
         current_id = get_file_identity(norm)
         if not current_id or current_id != expected_file_id:
@@ -236,11 +334,7 @@ def delete_path(
 
     try:
         if os.path.isfile(norm):
-            try:
-                os.chmod(norm, stat.S_IWRITE)
-            except OSError:
-                pass
-            os.remove(norm)
+            _delete_file_by_handle(norm, expected_file_id)
             if os.path.lexists(norm):
                 return DeleteResult(path=norm, status="error", error="Файл остался на диске после удаления.")
             return DeleteResult(path=norm, status="deleted", deleted_count=1)

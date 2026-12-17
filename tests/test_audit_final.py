@@ -274,7 +274,73 @@ class TestFileSubstitutionTOCTOU(unittest.TestCase):
                 allow_dir_delete=False,
                 expected_kind="file",
                 expected_file_id="123:456",
+                require_file_id=True,
             )
+
+    def test_empty_file_id_blocked_when_required_and_handle_delete_works(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "real.tmp"
+            f.write_bytes(b"hello")
+            blocked = deleter.delete_path(
+                str(f), SAFE, permanent=False, expected_kind="file", expected_file_id="", require_file_id=True
+            )
+            self.assertEqual(blocked.status, "blocked")
+            self.assertTrue(f.exists())
+
+            fid = scanner.get_file_identity(str(f))
+            deleted = deleter.delete_path(
+                str(f), SAFE, permanent=True, expected_kind="file", expected_file_id=fid, require_file_id=True
+            )
+            self.assertEqual(deleted.status, "deleted")
+            self.assertFalse(f.exists())
+
+
+class TestFinalStabilization(unittest.TestCase):
+    def test_defender_snapshot_fails_when_mp_preference_unknown(self) -> None:
+        with patch("win_tweaks._capture_reg_entry", return_value={"root": "HKLM", "subkey": "s", "name": "n", "exists": False, "key_existed": False, "reg_type": None, "value": None}), patch(
+            "win_tweaks._run_cmd", return_value=(1, "powershell error")
+        ):
+            with self.assertRaises(RuntimeError):
+                win_tweaks._capture_security_snapshot("defender_off")
+
+    def test_stop_and_disable_service_checks_pending_and_start_type(self) -> None:
+        with patch("win_tweaks._get_service_state", return_value="error"):
+            with self.assertRaises(RuntimeError):
+                win_tweaks._stop_and_disable_service("DiagTrack")
+
+        with patch("win_tweaks._get_service_state", side_effect=["running", "stopped"]), patch(
+            "win_tweaks._run_cmd", return_value=(0, "")
+        ), patch("win_tweaks._reg_read", return_value=2):
+            with self.assertRaises(RuntimeError):
+                win_tweaks._stop_and_disable_service("DiagTrack")
+
+    def test_power_plan_no_duplicate_on_reapply_and_deletes_created_on_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tweaks_state.json"
+            orig_guid = "381b4222-f694-41f0-9685-ff5bb260df2e"
+            new_guid = "11111111-2222-3333-4444-555555555555"
+            with patch("win_tweaks._state_backup_path", return_value=p), patch(
+                "win_tweaks._run_cmd",
+                side_effect=[
+                    (0, f"Power Scheme GUID: {orig_guid}  (Balanced)"),
+                    (0, f"Power Scheme GUID: {new_guid}  (Ultimate)"),
+                    (0, ""),
+                    (0, ""),
+                    (0, ""),
+                    (0, ""),
+                ],
+            ) as mock_cmd:
+                msg1 = win_tweaks.apply_perf_tweak("power_plan", True)
+                self.assertIn("обновлён", msg1)
+                msg2 = win_tweaks.apply_perf_tweak("power_plan", True)
+                self.assertIn("обновлён", msg2)
+                dup_calls = [c for c in mock_cmd.call_args_list if "-duplicatescheme" in c.args[0]]
+                self.assertEqual(len(dup_calls), 1)
+
+                msg_rb = win_tweaks.apply_perf_tweak("power_plan", False)
+                self.assertIn("восстановлено", msg_rb)
+                mock_cmd.assert_any_call(["powercfg", "/setactive", orig_guid])
+                mock_cmd.assert_any_call(["powercfg", "/delete", new_guid])
 
 
 if __name__ == "__main__":

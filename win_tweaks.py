@@ -921,6 +921,12 @@ def _restore_perf_snapshot(key: str, snap: dict) -> list[str]:
             code, out = _run_cmd(["powercfg", "/setactive", guid])
             if code != 0:
                 errors.append(f"powercfg setactive: {out[:100]}")
+            else:
+                created_guid = snap.get("created_guid", "")
+                if created_guid and created_guid.lower() != guid.lower():
+                    d_code, d_out = _run_cmd(["powercfg", "/delete", created_guid])
+                    if d_code != 0:
+                        errors.append(f"powercfg delete {created_guid}: {d_out[:100]}")
     elif key == "usb_suspend":
         ac, dc = snap.get("ac_dc", [None, None])
         if ac is None or dc is None:
@@ -1017,12 +1023,20 @@ def apply_perf_tweak(key: str, enable: bool) -> str:
                 _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, sys_key, "SystemResponsiveness", 0)
                 return "Готово."
             if key == "power_plan":
-                _run_cmd(["powercfg", "-duplicatescheme", "e9a42b02-d5df-448d-aa00-03f14749eb61"])
-                code, _ = _run_cmd(["powercfg", "/setactive", "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"])
+                created_guid = snap.get("created_guid", "")
+                if not created_guid:
+                    d_code, d_out = _run_cmd(["powercfg", "-duplicatescheme", "e9a42b02-d5df-448d-aa00-03f14749eb61"])
+                    created_guid = _extract_power_guid(d_out) if d_code == 0 else ""
+                    if created_guid:
+                        snap["created_guid"] = created_guid
+                        state["power_plan"] = snap
+                        _save_tweaks_state(state)
+                target_guid = created_guid or "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+                code, out = _run_cmd(["powercfg", "/setactive", target_guid])
+                if code != 0 and not created_guid:
+                    code, out = _run_cmd(["powercfg", "/setactive", "e9a42b02-d5df-448d-aa00-03f14749eb61"])
                 if code != 0:
-                    code2, out2 = _run_cmd(["powercfg", "/setactive", "e9a42b02-d5df-448d-aa00-03f14749eb61"])
-                    if code2 != 0:
-                        raise RuntimeError(f"powercfg: {out2[:100]}")
+                    raise RuntimeError(f"powercfg setactive: {out[:100]}")
                 return "План питания обновлён."
             if key == "mouse_raw":
                 _reg_write_sz(winreg.HKEY_CURRENT_USER, r"Control Panel\Mouse", "MouseSpeed", "0")
@@ -1277,14 +1291,35 @@ def _state_backup_path() -> Path:
     return _backups_dir() / "tweaks_state.json"
 
 
+def _wait_service_state(service_name: str, target_state: str, timeout_s: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if _get_service_state(service_name) == target_state:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+
+
 def _stop_and_disable_service(svc: str) -> None:
-    if _get_service_state(svc) == "running":
+    cur = _get_service_state(svc)
+    if cur == "pending":
+        if not _wait_service_state(svc, "stopped", 5.0):
+            cur = _get_service_state(svc)
+    if cur in {"error", "pending"}:
+        raise RuntimeError(f"Недостоверное состояние службы {svc}: {cur}")
+    if cur == "running":
         c_stop, o_stop = _run_cmd(["sc", "stop", svc])
         if c_stop != 0 and "1062" not in o_stop:
             raise RuntimeError(f"sc stop {svc}: {o_stop[:120]}")
+        if not _wait_service_state(svc, "stopped", 10.0):
+            raise RuntimeError(f"Служба {svc} не остановилась за отведённое время.")
     c_cfg, o_cfg = _run_cmd(["sc", "config", svc, "start=", "disabled"])
     if c_cfg != 0:
         raise RuntimeError(f"sc config {svc}: {o_cfg[:120]}")
+    actual_start = _reg_read(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Services\{svc}", "Start", None)
+    if actual_start is not None and int(actual_start) != 4:
+        raise RuntimeError(f"Тип запуска службы {svc} не изменился на disabled (Start={actual_start}).")
 
 
 def _load_tweaks_state() -> dict:
@@ -1478,6 +1513,9 @@ def _restore_service_entry(entry: dict) -> str | None:
             code, out = _run_cmd(["sc", "config", svc, "start=", mode])
             if code != 0:
                 errors.append(f"sc config {svc}: {out[:100]}")
+        actual_start = _reg_read(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Services\{svc}", "Start", None)
+        if actual_start is not None and int(actual_start) != int(start_val):
+            errors.append(f"{svc} Start остался {actual_start} вместо {start_val}")
     want_running = bool(entry.get("running"))
     cur_state = _get_service_state(svc)
     if want_running:
@@ -1485,14 +1523,14 @@ def _restore_service_entry(entry: dict) -> str | None:
             code, out = _run_cmd(["sc", "start", svc])
             if code != 0:
                 errors.append(f"sc start {svc}: {out[:100]}")
-            elif _get_service_state(svc) != "running":
+            elif not _wait_service_state(svc, "running", 10.0):
                 errors.append(f"Служба {svc} не перешла в состояние running после запуска.")
     else:
         if cur_state == "running":
             code, out = _run_cmd(["sc", "stop", svc])
             if code != 0 and "1062" not in out:
                 errors.append(f"sc stop {svc}: {out[:100]}")
-            elif _get_service_state(svc) == "running":
+            elif not _wait_service_state(svc, "stopped", 10.0):
                 errors.append(f"Служба {svc} осталась запущенной после остановки.")
     return "; ".join(errors) if errors else None
 
@@ -1534,11 +1572,10 @@ def _capture_security_snapshot(key: str) -> dict:
         code, out = _run_cmd(
             ["powershell", "-NoProfile", "-Command", "(Get-MpPreference).DisableRealtimeMonitoring"]
         )
-        if code == 0:
-            low = out.strip().lower()
-            snap["mp_realtime_disabled"] = low == "true"
-        else:
-            snap["mp_realtime_disabled"] = None
+        low = out.strip().lower()
+        if code != 0 or low not in {"true", "false"}:
+            raise RuntimeError(f"Не удалось достоверно определить состояние Defender Real-Time Protection: {out[:120]}")
+        snap["mp_realtime_disabled"] = low == "true"
     return snap
 
 
@@ -1554,13 +1591,17 @@ def _restore_security_snapshot(key: str, snap: dict) -> list[str]:
             errors.append(err)
     if key == "firewall_off" and "firewall" in snap:
         errors.extend(_restore_firewall_profiles(snap["firewall"]))
-    if key == "defender_off" and snap.get("mp_realtime_disabled") is not None:
-        val = "$true" if snap["mp_realtime_disabled"] else "$false"
-        code, out = _run_cmd(
-            ["powershell", "-NoProfile", "-Command", f"Set-MpPreference -DisableRealtimeMonitoring {val}"]
-        )
-        if code != 0:
-            errors.append(f"Set-MpPreference: {out[:100]}")
+    if key == "defender_off":
+        mp_val = snap.get("mp_realtime_disabled")
+        if mp_val is None:
+            errors.append("В снимке Defender отсутствует исходное состояние mp_realtime_disabled.")
+        else:
+            val = "$true" if mp_val else "$false"
+            code, out = _run_cmd(
+                ["powershell", "-NoProfile", "-Command", f"Set-MpPreference -DisableRealtimeMonitoring {val}"]
+            )
+            if code != 0:
+                errors.append(f"Set-MpPreference: {out[:100]}")
     return errors
 
 

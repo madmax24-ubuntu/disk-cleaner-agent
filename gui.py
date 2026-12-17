@@ -410,7 +410,8 @@ class DiskCleanerApp(tk.Tk):
                     permanent=permanent,
                     allow_dir_delete=(item.kind == "dir"),
                     expected_kind=item.kind,
-                    expected_file_id=item.file_id or None,
+                    expected_file_id=item.file_id,
+                    require_file_id=True,
                 )
                 if res.status in {"recycled", "deleted"}:
                     removed_paths.add(item.path)
@@ -623,7 +624,8 @@ class DiskCleanerApp(tk.Tk):
                     permanent=False,
                     allow_dir_delete=False,
                     expected_kind="file",
-                    expected_file_id=item.file_id or None,
+                    expected_file_id=item.file_id,
+                    require_file_id=True,
                 )
                 if res.status == "recycled":
                     results.append(f"OK (в Корзину): {item.path}")
@@ -848,8 +850,8 @@ class DiskCleanerApp(tk.Tk):
         if any(t.needs_admin for t in selected) and not self.admin:
             messagebox.showwarning("Нужны права администратора", "Перезапустите утилиту от администратора для изменения системных настроек.")
             return
-        has_sec = any(t.key in self.sec_keys for t in selected)
-        if has_sec:
+        sensitive_keys = self.sec_keys | {"vbs_off", "hags", "bcd_timer", "pwr_throt_off"}
+        if any(t.key in sensitive_keys for t in selected):
             act = "ПРИМЕНИТЬ" if enable else "ОТКАТИТЬ"
             reboot_keys = {"defender_off", "uac_off", "mpo_off", "hags", "bcd_timer", "pwr_throt_off", "vbs_off"}
             lines = [f"Вы собираетесь {act} следующие параметры ({len(selected)}):"]
