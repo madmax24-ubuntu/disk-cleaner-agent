@@ -181,10 +181,12 @@ def _safe_rmtree(dir_path: str, expected_dir_id: str | None = None) -> None:
             continue
         if is_reparse_point_path(curr):
             raise OSError(f"Пропущен вложенный reparse point / symlink: {curr}")
-        curr_id = dir_ids.get(curr) or get_file_identity(curr)
-        if not curr_id:
+        actual_curr_id = get_file_identity(curr)
+        if not actual_curr_id:
             raise OSError(f"Не удалось получить File ID каталога: {curr}")
-        dir_ids[curr] = curr_id
+        if curr in dir_ids and actual_curr_id != dir_ids[curr]:
+            raise OSError(f"Идентификатор каталога изменился перед обходом: {curr}")
+        dir_ids[curr] = actual_curr_id
         stack.append((curr, True))
         with os.scandir(curr) as it:
             for entry in it:

@@ -365,6 +365,7 @@ class TestFinalStabilization(unittest.TestCase):
                     (0, f"Power Scheme GUID: {orig_guid}  (Balanced)"),
                     (0, f"Power Scheme GUID: {orig_guid}  (Balanced)"),
                     (0, f"Power Scheme GUID: {new_guid}  (Ultimate)"),
+                    (0, f"Power Scheme GUID: {orig_guid}\nPower Scheme GUID: {new_guid}"),
                     (0, ""),
                     (0, f"Power Scheme GUID: {orig_guid}\nPower Scheme GUID: {new_guid}"),
                     (0, ""),
@@ -471,6 +472,51 @@ class TestFinalStabilization(unittest.TestCase):
                 self.assertEqual(res.status, "error")
                 self.assertIn("File ID", res.error)
                 self.assertTrue(f.exists())
+
+    def test_safe_rmtree_blocks_nested_dir_swap_before_scandir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root_swap"
+            sub = root / "sub"
+            sub.mkdir(parents=True)
+            victim = sub / "keep_me.txt"
+            victim.write_text("important", encoding="utf-8")
+            root_id = scanner.get_file_identity(str(root))
+            orig_id = deleter.get_file_identity
+            sub_calls = {"n": 0}
+
+            def swapped_id(path: str) -> str:
+                if os.path.normpath(path) == os.path.normpath(str(sub)):
+                    sub_calls["n"] += 1
+                    return "111:1" if sub_calls["n"] == 1 else "111:999"
+                return orig_id(path)
+
+            with patch("deleter.get_file_identity", side_effect=swapped_id):
+                res = deleter.delete_path(
+                    str(root), SAFE, permanent=True, allow_dir_delete=True, expected_kind="dir", expected_file_id=root_id, require_file_id=True
+                )
+                self.assertEqual(res.status, "error")
+                self.assertIn("изменился перед обходом", res.error)
+                self.assertTrue(victim.exists())
+
+    def test_power_plan_list_error_after_duplicate_persists_pending_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tweaks_state.json"
+            orig_guid = "381b4222-f694-41f0-9685-ff5bb260df2e"
+            new_guid = "44444444-5555-6666-7777-888888888888"
+            with patch("win_tweaks._state_backup_path", return_value=p), patch(
+                "win_tweaks._run_cmd",
+                side_effect=[
+                    (0, f"Power Scheme GUID: {orig_guid}"),
+                    (0, f"Power Scheme GUID: {orig_guid}"),
+                    (0, f"Power Scheme GUID: {new_guid}"),
+                    (1, "powercfg /list failed"),
+                    (0, ""),
+                ],
+            ):
+                msg = win_tweaks.apply_perf_tweak("power_plan", True)
+                self.assertIn("частичный откат", msg.lower())
+                state = win_tweaks._load_tweaks_state()
+                self.assertTrue(state["power_plan"]["pending_cleanup"])
 
 
 if __name__ == "__main__":

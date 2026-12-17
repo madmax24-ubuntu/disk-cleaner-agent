@@ -1054,13 +1054,18 @@ def apply_perf_tweak(key: str, enable: bool) -> str:
                     d_code, d_out = _run_cmd(["powercfg", "-duplicatescheme", "e9a42b02-d5df-448d-aa00-03f14749eb61"])
                     if d_code != 0:
                         raise RuntimeError(f"powercfg -duplicatescheme ({d_code}): {d_out[:120]}")
+                    snap["pending_cleanup"] = True
+                    snap["ambiguous_before_guids"] = sorted(before_guids)
+                    state["power_plan"] = snap
+                    _save_tweaks_state(state)
+
+                    after_guids = _list_power_scheme_guids()
                     created_guid = _extract_power_guid(d_out)
+                    if created_guid and (created_guid.lower() in before_guids or created_guid.lower() not in after_guids):
+                        created_guid = ""
                     if not created_guid:
-                        after_guids = _list_power_scheme_guids()
                         diff = after_guids - before_guids
                         if len(diff) != 1:
-                            snap["pending_cleanup"] = True
-                            snap["ambiguous_before_guids"] = sorted(before_guids)
                             snap["ambiguous_after_guids"] = sorted(after_guids)
                             state["power_plan"] = snap
                             _save_tweaks_state(state)
@@ -1069,6 +1074,9 @@ def apply_perf_tweak(key: str, enable: bool) -> str:
                             )
                         created_guid = next(iter(diff))
                     snap["created_guid"] = created_guid
+                    snap.pop("pending_cleanup", None)
+                    snap.pop("ambiguous_before_guids", None)
+                    snap.pop("ambiguous_after_guids", None)
                     state["power_plan"] = snap
                     _save_tweaks_state(state)
                 code, out = _run_cmd(["powercfg", "/setactive", created_guid])
