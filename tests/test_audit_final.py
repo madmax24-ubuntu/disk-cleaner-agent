@@ -429,6 +429,48 @@ class TestFinalStabilization(unittest.TestCase):
             ):
                 msg_amb = win_tweaks.apply_perf_tweak("power_plan", True)
                 self.assertIn("не удалось однозначно", msg_amb.lower())
+                self.assertTrue(win_tweaks._load_tweaks_state()["power_plan"]["pending_cleanup"])
+
+            with patch("win_tweaks._state_backup_path", return_value=p3), patch(
+                "win_tweaks._run_cmd", return_value=(0, "")
+            ) as mock_reapply:
+                msg_re = win_tweaks.apply_perf_tweak("power_plan", True)
+                self.assertIn("незавершённое состояние", msg_re.lower())
+                dup_calls = [c for c in mock_reapply.call_args_list if "-duplicatescheme" in c.args[0]]
+                self.assertEqual(len(dup_calls), 0)
+
+                msg_rb_amb = win_tweaks.apply_perf_tweak("power_plan", False)
+                self.assertIn("ошибками", msg_rb_amb.lower())
+                self.assertIn("power_plan", win_tweaks._load_tweaks_state())
+
+    def test_service_pending_to_stopped_and_missing_start_type(self) -> None:
+        with patch("win_tweaks._get_service_state", side_effect=["pending", "stopped", "stopped"]), patch(
+            "win_tweaks._wait_service_state", return_value=True
+        ), patch("win_tweaks._run_cmd", return_value=(0, "")), patch("win_tweaks._reg_read", return_value=4):
+            win_tweaks._stop_and_disable_service("DiagTrack")
+
+        err = win_tweaks._restore_service_entry({"name": "DiagTrack", "start_type": None, "running": False})
+        self.assertIsNotNone(err)
+        self.assertIn("отсутствует исходный start_type", err)
+
+    def test_safe_rmtree_blocks_missing_file_id_and_dir_swap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "dir_missing_id"
+            root.mkdir()
+            f = root / "a.txt"
+            f.write_text("1", encoding="utf-8")
+            root_id = scanner.get_file_identity(str(root))
+            orig_id = deleter.get_file_identity
+            with patch(
+                "deleter.get_file_identity",
+                side_effect=lambda p: "" if p.endswith("a.txt") else orig_id(p),
+            ):
+                res = deleter.delete_path(
+                    str(root), SAFE, permanent=True, allow_dir_delete=True, expected_kind="dir", expected_file_id=root_id, require_file_id=True
+                )
+                self.assertEqual(res.status, "error")
+                self.assertIn("File ID", res.error)
+                self.assertTrue(f.exists())
 
 
 if __name__ == "__main__":

@@ -16,3 +16,15 @@ jobs:
           python-version: "3.12"
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
+      - name: Verify EXE build
+        run: |
+          pip install pyinstaller
+          pyinstaller --onefile --windowed --optimize=2 --name DiskCleanerOptimizer `
+            --exclude-module unittest --exclude-module pydoc --exclude-module doctest `
+            --exclude-module sqlite3 --exclude-module xmlrpc `
+            --exclude-module ftplib --exclude-module poplib --exclude-module imaplib `
+            --exclude-module smtplib --exclude-module multiprocessing --exclude-module asyncio `
+            --exclude-module ssl --exclude-module _ssl --exclude-module ensurepip `
+            --exclude-module venv --exclude-module idlelib --exclude-module turtle `
+            --exclude-module turtledemo `
+            gui.py

@@ -939,6 +939,10 @@ def _restore_perf_snapshot(key: str, snap: dict) -> list[str]:
                     d_code, d_out = _run_cmd(["powercfg", "/delete", created_guid])
                     if d_code != 0:
                         errors.append(f"powercfg delete {created_guid}: {d_out[:100]}")
+                elif snap.get("pending_cleanup"):
+                    errors.append(
+                        "Созданная ранее схема питания не была однозначно идентифицирована; проверьте powercfg /list вручную."
+                    )
     elif key == "usb_suspend":
         ac, dc = snap.get("ac_dc", [None, None])
         if ac is None or dc is None:
@@ -1035,6 +1039,11 @@ def apply_perf_tweak(key: str, enable: bool) -> str:
                 _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, sys_key, "SystemResponsiveness", 0)
                 return "Готово."
             if key == "power_plan":
+                if snap.get("pending_cleanup"):
+                    return (
+                        "Незавершённое состояние схемы питания от предыдущего запуска: "
+                        "сначала проверьте `powercfg /list` или выполните откат."
+                    )
                 created_guid = snap.get("created_guid", "")
                 if created_guid:
                     existing = _list_power_scheme_guids()
@@ -1050,7 +1059,14 @@ def apply_perf_tweak(key: str, enable: bool) -> str:
                         after_guids = _list_power_scheme_guids()
                         diff = after_guids - before_guids
                         if len(diff) != 1:
-                            raise RuntimeError("Не удалось однозначно определить GUID созданной схемы питания через powercfg /list.")
+                            snap["pending_cleanup"] = True
+                            snap["ambiguous_before_guids"] = sorted(before_guids)
+                            snap["ambiguous_after_guids"] = sorted(after_guids)
+                            state["power_plan"] = snap
+                            _save_tweaks_state(state)
+                            raise RuntimeError(
+                                "Не удалось однозначно определить GUID созданной схемы питания через powercfg /list."
+                            )
                         created_guid = next(iter(diff))
                     snap["created_guid"] = created_guid
                     state["power_plan"] = snap
@@ -1325,8 +1341,8 @@ def _wait_service_state(service_name: str, target_state: str, timeout_s: float =
 def _stop_and_disable_service(svc: str) -> None:
     cur = _get_service_state(svc)
     if cur == "pending":
-        if not _wait_service_state(svc, "stopped", 5.0):
-            cur = _get_service_state(svc)
+        _wait_service_state(svc, "stopped", 5.0)
+        cur = _get_service_state(svc)
     if cur in {"error", "pending"}:
         raise RuntimeError(f"Недостоверное состояние службы {svc}: {cur}")
     if cur == "running":
@@ -1526,7 +1542,9 @@ def _restore_service_entry(entry: dict) -> str | None:
     start_val = entry.get("start_type")
     start_map = {0: "boot", 1: "system", 2: "auto", 3: "demand", 4: "disabled"}
     errors: list[str] = []
-    if start_val is not None:
+    if start_val is None:
+        errors.append(f"В снимке службы {svc} отсутствует исходный start_type.")
+    else:
         try:
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Services\{svc}", "Start", int(start_val))
         except OSError as exc:
