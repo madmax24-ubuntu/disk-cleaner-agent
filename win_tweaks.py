@@ -1175,13 +1175,23 @@ def _is_firewall_disabled() -> bool:
 def get_security_tweaks() -> list[PerfTweak]:
     pol = r"SOFTWARE\Policies\Microsoft\Windows Defender"
     rtp = pol + r"\Real-Time Protection"
-    def_off = (
+    rt_local = r"SOFTWARE\Microsoft\Windows Defender\Real-Time Protection"
+    policy_off = (
         _reg_read(winreg.HKEY_LOCAL_MACHINE, pol, "DisableAntiSpyware", 0) == 1
         and _reg_read(winreg.HKEY_LOCAL_MACHINE, rtp, "DisableRealtimeMonitoring", 0) == 1
     )
+    rt_off = _reg_read(winreg.HKEY_LOCAL_MACHINE, rt_local, "DisableRealtimeMonitoring", 0) == 1
+    svc_stopped = _get_service_state("WinDefend") != "running"
+    def_off = policy_off or rt_off or svc_stopped
     tp_on = _is_tamper_protection_on()
-    if def_off:
+    if policy_off:
         def_status = "Отключён (политики)"
+    elif svc_stopped and rt_off:
+        def_status = "Отключён (служба и Real-Time)"
+    elif svc_stopped:
+        def_status = "Отключён (служба остановлена)"
+    elif rt_off:
+        def_status = "Отключён (Real-Time выкл)"
     elif tp_on:
         def_status = "Включён (Tamper Protection активна)"
     else:
@@ -1189,7 +1199,16 @@ def get_security_tweaks() -> list[PerfTweak]:
 
     fw_off = _is_firewall_disabled()
     uac_sys = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
-    uac_off = _reg_read(winreg.HKEY_LOCAL_MACHINE, uac_sys, "EnableLUA", 1) == 0
+    enable_lua = _reg_read(winreg.HKEY_LOCAL_MACHINE, uac_sys, "EnableLUA", 1)
+    consent = _reg_read(winreg.HKEY_LOCAL_MACHINE, uac_sys, "ConsentPromptBehaviorAdmin", 5)
+    prompt_sd = _reg_read(winreg.HKEY_LOCAL_MACHINE, uac_sys, "PromptOnSecureDesktop", 1)
+    uac_off = (enable_lua == 0) or (consent == 0 and prompt_sd == 0)
+    if enable_lua == 0:
+        uac_status = "Отключён (EnableLUA=0)"
+    elif consent == 0 and prompt_sd == 0:
+        uac_status = "Отключён (без уведомлений)"
+    else:
+        uac_status = "Включён"
 
     tel_off = (
         _reg_read(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry", 1)
@@ -1241,7 +1260,7 @@ def get_security_tweaks() -> list[PerfTweak]:
             description="Отключает запросы UAC (EnableLUA=0, ConsentPromptBehaviorAdmin=0). Требуется перезагрузка.",
             needs_admin=True,
             is_applied=uac_off,
-            status_text="Отключён" if uac_off else "Включён",
+            status_text=uac_status,
         ),
         PerfTweak(
             key="telemetry_full_off",

@@ -518,6 +518,27 @@ class TestFinalStabilization(unittest.TestCase):
                 state = win_tweaks._load_tweaks_state()
                 self.assertTrue(state["power_plan"]["pending_cleanup"])
 
+    def test_uac_slider_and_defender_service_detection(self) -> None:
+        def fake_reg(root, subkey, name, default=None):
+            if name == "EnableLUA":
+                return 1
+            if name in {"ConsentPromptBehaviorAdmin", "PromptOnSecureDesktop"}:
+                return 0
+            if subkey.endswith("Real-Time Protection") and "Policies" not in subkey and name == "DisableRealtimeMonitoring":
+                return 1
+            return default
+
+        with patch("win_tweaks._reg_read", side_effect=fake_reg), patch(
+            "win_tweaks._get_service_state", return_value="stopped"
+        ), patch("win_tweaks._is_firewall_disabled", return_value=False), patch(
+            "win_tweaks._is_tamper_protection_on", return_value=False
+        ):
+            tweaks = {t.key: t for t in win_tweaks.get_security_tweaks()}
+            self.assertTrue(tweaks["uac_off"].is_applied)
+            self.assertIn("без уведомлений", tweaks["uac_off"].status_text)
+            self.assertTrue(tweaks["defender_off"].is_applied)
+            self.assertIn("служба", tweaks["defender_off"].status_text)
+
 
 if __name__ == "__main__":
     unittest.main()
