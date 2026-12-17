@@ -395,8 +395,8 @@ def run_win_clean_task(key: str) -> str:
         broken = _scan_broken_registry_paths()
         if not broken:
             return "Битых записей не найдено."
-        backup_dir = Path(__file__).resolve().parent / "backups"
-        backup_dir.mkdir(exist_ok=True)
+        backup_dir = _backups_dir()
+        backup_dir.mkdir(parents=True, exist_ok=True)
         backed_up: set[str] = set()
         failed_backups: list[str] = []
         for idx, subkey in enumerate(sorted({s for s, _ in broken})):
@@ -766,146 +766,273 @@ def get_perf_tweaks() -> list[PerfTweak]:
     ]
 
 
+_PERF_REG_TARGETS: dict[str, list[tuple[str, str, str]]] = {
+    "dvr_off": [
+        ("HKCU", r"System\GameConfigStore", "GameDVR_Enabled"),
+        ("HKCU", r"System\GameConfigStore", "GameDVR_FSEBehaviorMode"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows\GameDVR", "AllowGameDVR"),
+    ],
+    "mpo_off": [("HKLM", r"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode")],
+    "hags": [("HKLM", r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode")],
+    "mmcss": [
+        ("HKLM", r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "GPU Priority"),
+        ("HKLM", r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "Priority"),
+        ("HKLM", r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "Scheduling Category"),
+        ("HKLM", r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "SFIO Priority"),
+        ("HKLM", r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "NetworkThrottlingIndex"),
+        ("HKLM", r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness"),
+    ],
+    "mouse_raw": [
+        ("HKCU", r"Control Panel\Mouse", "MouseSpeed"),
+        ("HKCU", r"Control Panel\Mouse", "MouseThreshold1"),
+        ("HKCU", r"Control Panel\Mouse", "MouseThreshold2"),
+    ],
+    "game_mode": [("HKCU", r"Software\Microsoft\GameBar", "AllowAutoGameMode")],
+    "win32_prio": [("HKLM", r"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation")],
+    "pwr_throt_off": [("HKLM", r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff")],
+    "bg_uwp_off": [
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled")
+    ],
+    "vbs_off": [
+        ("HKLM", r"SYSTEM\CurrentControlSet\Control\DeviceGuard", "EnableVirtualizationBasedSecurity"),
+        (
+            "HKLM",
+            r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
+            "Enabled",
+        ),
+    ],
+}
+
+_PERF_SVC_TARGETS: dict[str, list[str]] = {
+    "diagtrack_off": ["DiagTrack"],
+}
+
+
+def _extract_power_guid(text: str) -> str:
+    for token in text.split():
+        if len(token) == 36 and token.count("-") == 4:
+            return token
+    return ""
+
+
+def _parse_ac_dc_hex(text: str) -> tuple[str | None, str | None]:
+    vals = [line.split(":", 1)[1].strip() for line in text.splitlines() if "0x" in line and ":" in line]
+    ac = vals[0] if len(vals) >= 1 else None
+    dc = vals[1] if len(vals) >= 2 else None
+    return ac, dc
+
+
+def _capture_nagle_interfaces() -> list[dict]:
+    base = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces"
+    items: list[dict] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base, 0, winreg.KEY_READ) as k:
+            idx = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(k, idx)
+                    idx += 1
+                    full = f"{base}\\{sub}"
+                    ip = _reg_read(winreg.HKEY_LOCAL_MACHINE, full, "DhcpIPAddress") or _reg_read(
+                        winreg.HKEY_LOCAL_MACHINE, full, "IPAddress"
+                    )
+                    if ip:
+                        items.append(_capture_reg_entry("HKLM", full, "TcpAckFrequency"))
+                        items.append(_capture_reg_entry("HKLM", full, "TCPNoDelay"))
+                except OSError:
+                    break
+    except OSError:
+        pass
+    return items
+
+
+def _capture_perf_snapshot(key: str) -> dict:
+    snap: dict = {
+        "registry": [_capture_reg_entry(r, s, n) for r, s, n in _PERF_REG_TARGETS.get(key, [])],
+        "services": [_capture_service_entry(svc) for svc in _PERF_SVC_TARGETS.get(key, [])],
+    }
+    if key == "power_plan":
+        code, out = _run_cmd(["powercfg", "/getactivescheme"])
+        snap["power_guid"] = _extract_power_guid(out) if code == 0 else ""
+    elif key == "usb_suspend":
+        _, out = _run_cmd(["powercfg", "/qh", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226"])
+        ac, dc = _parse_ac_dc_hex(out)
+        snap["ac_dc"] = [ac, dc]
+    elif key == "core_parking":
+        _, out = _run_cmd(["powercfg", "/qh", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES"])
+        ac, dc = _parse_ac_dc_hex(out)
+        snap["ac_dc"] = [ac, dc]
+    elif key == "bcd_timer":
+        _, out = _run_cmd(["bcdedit", "/enum", "{current}"])
+        bcd: dict[str, str | None] = {"disabledynamictick": None, "tscsyncpolicy": None, "useplatformclock": None}
+        for line in out.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[0].lower() in bcd:
+                bcd[parts[0].lower()] = parts[1]
+        snap["bcd"] = bcd
+    elif key == "nagle_off":
+        snap["registry"].extend(_capture_nagle_interfaces())
+    return snap
+
+
+def _restore_perf_snapshot(key: str, snap: dict) -> list[str]:
+    errors: list[str] = []
+    for reg_entry in snap.get("registry", []):
+        err = _restore_reg_entry(reg_entry)
+        if err:
+            errors.append(err)
+    for svc_entry in snap.get("services", []):
+        err = _restore_service_entry(svc_entry)
+        if err:
+            errors.append(err)
+    if key == "power_plan":
+        guid = snap.get("power_guid", "")
+        if guid:
+            code, out = _run_cmd(["powercfg", "/setactive", guid])
+            if code != 0:
+                errors.append(f"powercfg setactive: {out[:100]}")
+    elif key == "usb_suspend":
+        ac, dc = snap.get("ac_dc", [None, None])
+        if ac is not None:
+            _run_cmd(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", str(int(ac, 16))])
+        if dc is not None:
+            _run_cmd(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", str(int(dc, 16))])
+        _run_cmd(["powercfg", "/setactive", "SCHEME_CURRENT"])
+    elif key == "core_parking":
+        ac, dc = snap.get("ac_dc", [None, None])
+        if ac is not None:
+            _run_cmd(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", str(int(ac, 16))])
+        if dc is not None:
+            _run_cmd(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", str(int(dc, 16))])
+        _run_cmd(["powercfg", "/setactive", "SCHEME_CURRENT"])
+    elif key == "bcd_timer":
+        bcd = snap.get("bcd", {})
+        for b_key, b_val in bcd.items():
+            if b_val is None:
+                _run_cmd(["bcdedit", "/deletevalue", b_key])
+            else:
+                code, out = _run_cmd(["bcdedit", "/set", b_key, b_val])
+                if code != 0:
+                    errors.append(f"bcdedit {b_key}: {out[:100]}")
+    return errors
+
+
 def apply_perf_tweak(key: str, enable: bool) -> str:
-    if key == "dvr_off":
-        if enable:
+    valid_keys = set(_PERF_REG_TARGETS) | set(_PERF_SVC_TARGETS) | {"power_plan", "usb_suspend", "core_parking", "bcd_timer", "nagle_off"}
+    if key not in valid_keys:
+        return "Неизвестная настройка."
+
+    state = _load_tweaks_state()
+
+    if not enable:
+        snap = state.get(key)
+        if not snap:
+            return "Откат невозможен: резервная копия исходного состояния не найдена."
+        errors = _restore_perf_snapshot(key, snap)
+        if errors:
+            return f"Откат выполнен с ошибками (резервная копия сохранена): {'; '.join(errors[:5])}"
+        del state[key]
+        _save_tweaks_state(state)
+        return "Исходное состояние полностью восстановлено."
+
+    if key not in state:
+        try:
+            state[key] = _capture_perf_snapshot(key)
+            _save_tweaks_state(state)
+        except Exception as exc:
+            return f"Ошибка создания резервной копии до применения: {exc}"
+
+    snap = state[key]
+    try:
+        if key == "dvr_off":
             _reg_write_dword(winreg.HKEY_CURRENT_USER, r"System\GameConfigStore", "GameDVR_Enabled", 0)
             _reg_write_dword(winreg.HKEY_CURRENT_USER, r"System\GameConfigStore", "GameDVR_FSEBehaviorMode", 2)
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\Microsoft\Windows\GameDVR", "AllowGameDVR", 0)
-        else:
-            _reg_write_dword(winreg.HKEY_CURRENT_USER, r"System\GameConfigStore", "GameDVR_Enabled", 1)
-            _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\Microsoft\Windows\GameDVR", "AllowGameDVR")
-        return "Готово."
-
-    if key == "mpo_off":
-        if enable:
+            return "Готово."
+        if key == "mpo_off":
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode", 5)
-        else:
-            _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode")
-        return "Готово (потребуется перезагрузка)."
-
-    if key == "hags":
-        _reg_write_dword(
-            winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", 2 if enable else 1
-        )
-        return "Готово (потребуется перезагрузка)."
-
-    if key == "mmcss":
-        games_key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games"
-        sys_key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile"
-        if enable:
+            return "Готово (потребуется перезагрузка)."
+        if key == "hags":
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", 2)
+            return "Готово (потребуется перезагрузка)."
+        if key == "mmcss":
+            games_key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games"
+            sys_key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile"
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, games_key, "GPU Priority", 8)
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, games_key, "Priority", 6)
             _reg_write_sz(winreg.HKEY_LOCAL_MACHINE, games_key, "Scheduling Category", "High")
             _reg_write_sz(winreg.HKEY_LOCAL_MACHINE, games_key, "SFIO Priority", "High")
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, sys_key, "NetworkThrottlingIndex", 0xFFFFFFFF)
             _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, sys_key, "SystemResponsiveness", 0)
-        else:
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, games_key, "GPU Priority", 2)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, games_key, "Priority", 2)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, sys_key, "NetworkThrottlingIndex", 10)
-            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, sys_key, "SystemResponsiveness", 20)
-        return "Готово."
-
-    if key == "power_plan":
-        if enable:
+            return "Готово."
+        if key == "power_plan":
             _run_cmd(["powercfg", "-duplicatescheme", "e9a42b02-d5df-448d-aa00-03f14749eb61"])
             code, _ = _run_cmd(["powercfg", "/setactive", "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"])
             if code != 0:
-                _run_cmd(["powercfg", "/setactive", "e9a42b02-d5df-448d-aa00-03f14749eb61"])
-        else:
-            _run_cmd(["powercfg", "/setactive", "381b4222-f694-41f0-9685-ff5bb260df2e"])
-        return "План питания обновлён."
-
-    if key == "mouse_raw":
-        if enable:
+                code2, out2 = _run_cmd(["powercfg", "/setactive", "e9a42b02-d5df-448d-aa00-03f14749eb61"])
+                if code2 != 0:
+                    raise RuntimeError(f"powercfg: {out2[:100]}")
+            return "План питания обновлён."
+        if key == "mouse_raw":
             _reg_write_sz(winreg.HKEY_CURRENT_USER, r"Control Panel\Mouse", "MouseSpeed", "0")
             _reg_write_sz(winreg.HKEY_CURRENT_USER, r"Control Panel\Mouse", "MouseThreshold1", "0")
             _reg_write_sz(winreg.HKEY_CURRENT_USER, r"Control Panel\Mouse", "MouseThreshold2", "0")
-        else:
-            _reg_write_sz(winreg.HKEY_CURRENT_USER, r"Control Panel\Mouse", "MouseSpeed", "1")
-            _reg_write_sz(winreg.HKEY_CURRENT_USER, r"Control Panel\Mouse", "MouseThreshold1", "6")
-            _reg_write_sz(winreg.HKEY_CURRENT_USER, r"Control Panel\Mouse", "MouseThreshold2", "10")
-        return "Настройки мыши обновлены."
-
-    if key == "game_mode":
-        _reg_write_dword(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\GameBar", "AllowAutoGameMode", 1 if enable else 0)
-        return "Игровой режим обновлён."
-
-    if key == "bcd_timer":
-        if enable:
-            _run_cmd(["bcdedit", "/set", "disabledynamictick", "yes"])
-            _run_cmd(["bcdedit", "/set", "tscsyncpolicy", "Enhanced"])
+            return "Настройки мыши обновлены."
+        if key == "game_mode":
+            _reg_write_dword(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\GameBar", "AllowAutoGameMode", 1)
+            return "Игровой режим обновлён."
+        if key == "bcd_timer":
+            for args in (
+                ["bcdedit", "/set", "disabledynamictick", "yes"],
+                ["bcdedit", "/set", "tscsyncpolicy", "Enhanced"],
+            ):
+                code, out = _run_cmd(args)
+                if code != 0:
+                    raise RuntimeError(f"bcdedit: {out[:100]}")
             _run_cmd(["bcdedit", "/deletevalue", "useplatformclock"])
-        else:
-            _run_cmd(["bcdedit", "/deletevalue", "disabledynamictick"])
-            _run_cmd(["bcdedit", "/deletevalue", "tscsyncpolicy"])
-        return "Параметры BCD обновлены (потребуется перезагрузка)."
-
-    if key == "usb_suspend":
-        val = "0" if enable else "1"
-        _run_cmd(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", val])
-        _run_cmd(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", val])
-        _run_cmd(["powercfg", "/setactive", "SCHEME_CURRENT"])
-        return "USB Selective Suspend обновлён."
-
-    if key == "core_parking":
-        val = "100" if enable else "5"
-        _run_cmd(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", val])
-        _run_cmd(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", val])
-        _run_cmd(["powercfg", "/setactive", "SCHEME_CURRENT"])
-        return "Параметры парковки ядер обновлены."
-
-    if key == "nagle_off":
-        _set_nagle(enable)
-        return "Параметры TCPNoDelay обновлены."
-
-    if key == "diagtrack_off":
-        if enable:
+            return "Параметры BCD обновлены (потребуется перезагрузка)."
+        if key == "usb_suspend":
+            _run_cmd(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", "0"])
+            _run_cmd(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", "0"])
+            _run_cmd(["powercfg", "/setactive", "SCHEME_CURRENT"])
+            return "USB Selective Suspend обновлён."
+        if key == "core_parking":
+            _run_cmd(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", "100"])
+            _run_cmd(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", "100"])
+            _run_cmd(["powercfg", "/setactive", "SCHEME_CURRENT"])
+            return "Параметры парковки ядер обновлены."
+        if key == "nagle_off":
+            _set_nagle(True)
+            return "Параметры TCPNoDelay обновлены."
+        if key == "diagtrack_off":
             _run_cmd(["sc", "stop", "DiagTrack"])
-            _run_cmd(["sc", "config", "DiagTrack", "start=", "disabled"])
-        else:
-            _run_cmd(["sc", "config", "DiagTrack", "start=", "auto"])
-            _run_cmd(["sc", "start", "DiagTrack"])
-        return "Служба DiagTrack обновлена."
-
-    if key == "win32_prio":
-        _reg_write_dword(
-            winreg.HKEY_LOCAL_MACHINE,
-            r"SYSTEM\CurrentControlSet\Control\PriorityControl",
-            "Win32PrioritySeparation",
-            0x26 if enable else 2,
-        )
-        return "Win32PrioritySeparation обновлён."
-
-    if key == "pwr_throt_off":
-        if enable:
+            code, out = _run_cmd(["sc", "config", "DiagTrack", "start=", "disabled"])
+            if code != 0:
+                raise RuntimeError(f"sc config DiagTrack: {out[:100]}")
+            return "Служба DiagTrack обновлена."
+        if key == "win32_prio":
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", 0x26)
+            return "Win32PrioritySeparation обновлён."
+        if key == "pwr_throt_off":
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff", 1)
+            return "Power Throttling обновлён (потребуется перезагрузка)."
+        if key == "bg_uwp_off":
+            _reg_write_dword(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", 1)
+            return "Фоновые UWP-приложения обновлены."
+        if key == "vbs_off":
+            _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\DeviceGuard", "EnableVirtualizationBasedSecurity", 0)
             _reg_write_dword(
-                winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff", 1
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
+                "Enabled",
+                0,
             )
-        else:
-            _reg_delete_val(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff")
-        return "Power Throttling обновлён (потребуется перезагрузка)."
-
-    if key == "bg_uwp_off":
-        _reg_write_dword(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications",
-            "GlobalUserDisabled",
-            1 if enable else 0,
-        )
-        return "Фоновые UWP-приложения обновлены."
-
-    if key == "vbs_off":
-        val = 0 if enable else 1
-        _reg_write_dword(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\DeviceGuard", "EnableVirtualizationBasedSecurity", val)
-        _reg_write_dword(
-            winreg.HKEY_LOCAL_MACHINE,
-            r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
-            "Enabled",
-            val,
-        )
-        return "Параметры VBS/HVCI обновлены (потребуется перезагрузка)."
+            return "Параметры VBS/HVCI обновлены (потребуется перезагрузка)."
+    except Exception as exc:
+        rb_errors = _restore_perf_snapshot(key, snap)
+        if rb_errors:
+            return f"Ошибка применения ({exc}); частичный откат также с ошибками: {'; '.join(rb_errors[:3])}"
+        return f"Ошибка применения ({exc}); выполнен автооткат к исходному состоянию."
 
     return "Неизвестная настройка."
 
@@ -1077,9 +1204,16 @@ _SEC_SVC_TARGETS: dict[str, list[str]] = {
 }
 
 
-def _state_backup_path() -> Path:
+def _backups_dir() -> Path:
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        return Path(local) / "DiskCleanerOptimizer" / "backups"
     base = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-    return base / "backups" / "tweaks_state.json"
+    return base / "backups"
+
+
+def _state_backup_path() -> Path:
+    return _backups_dir() / "tweaks_state.json"
 
 
 def _load_tweaks_state() -> dict:

@@ -477,6 +477,39 @@ class TestWinTweaksAudit(unittest.TestCase):
         self.assertFalse(dummy.perf_vars["defender_off"].val)
         self.assertFalse(dummy.perf_vars["firewall_off"].val)
 
+    def test_perf_tweak_exact_rollback_and_localappdata_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp}, clear=False):
+                expected = Path(tmp) / "DiskCleanerOptimizer" / "backups" / "tweaks_state.json"
+                self.assertEqual(win_tweaks._state_backup_path(), expected)
+
+                reg_store = {
+                    ("HKCU", r"Control Panel\Mouse", "MouseSpeed"): (1, "2"),
+                    ("HKCU", r"Control Panel\Mouse", "MouseThreshold1"): (1, "4"),
+                    ("HKCU", r"Control Panel\Mouse", "MouseThreshold2"): (1, "8"),
+                }
+
+                def fake_capture(r: str, s: str, n: str) -> dict:
+                    rt, val = reg_store[(r, s, n)]
+                    return {"root": r, "subkey": s, "name": n, "exists": True, "reg_type": rt, "value": val}
+
+                def fake_restore(entry: dict):
+                    reg_store[(entry["root"], entry["subkey"], entry["name"])] = (entry["reg_type"], entry["value"])
+                    return None
+
+                def fake_write_sz(root: int, subkey: str, name: str, value: str) -> None:
+                    reg_store[("HKCU", subkey, name)] = (1, value)
+
+                with patch("win_tweaks._capture_reg_entry", side_effect=fake_capture), patch(
+                    "win_tweaks._restore_reg_entry", side_effect=fake_restore
+                ), patch("win_tweaks._reg_write_sz", side_effect=fake_write_sz):
+                    win_tweaks.apply_perf_tweak("mouse_raw", True)
+                    self.assertEqual(reg_store[("HKCU", r"Control Panel\Mouse", "MouseSpeed")], (1, "0"))
+                    win_tweaks.apply_perf_tweak("mouse_raw", False)
+                    self.assertEqual(reg_store[("HKCU", r"Control Panel\Mouse", "MouseSpeed")], (1, "2"))
+                    self.assertEqual(reg_store[("HKCU", r"Control Panel\Mouse", "MouseThreshold1")], (1, "4"))
+                    self.assertEqual(reg_store[("HKCU", r"Control Panel\Mouse", "MouseThreshold2")], (1, "8"))
+
     def test_windows_old_uses_native_cleanmgr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "Windows.old").mkdir()
